@@ -797,7 +797,9 @@ class Session:
 
     def get_long_term_key(self, rand: bytes, ediv: int) -> bytes | None:
         if not self.sc and not self.completed:
-            if rand == self.ltk_rand and ediv == self.ltk_ediv:
+            # Legacy pairing encrypts with the STK, asked for with EDIV 0 and Rand 0
+            # (Core Vol 3, Part H, 2.4.4.1)
+            if rand == bytes(8) and ediv == 0:
                 return self.stk
         else:
             return self.ltk
@@ -1324,26 +1326,30 @@ class Session:
         if self.sc or self.connection.transport == PhysicalTransport.BR_EDR:
             keys.ltk = PairingKeys.Key(value=self.ltk, authenticated=authenticated)
         else:
-            our_ltk_key = PairingKeys.Key(
-                value=self.ltk,
-                authenticated=authenticated,
-                ediv=self.ltk_ediv,
-                rand=self.ltk_rand,
+            # A legacy LTK is the key of the device that distributed it, used when
+            # that device is the peripheral: ltk_peripheral is the one we sent (we
+            # answer the peer's LTK request with it, matching its EDIV and Rand),
+            # ltk_central the one we received (we start encryption with it as the
+            # central). The same whichever side initiated the pairing.
+            our_distribution = (
+                self.initiator_key_distribution
+                if self.is_initiator
+                else self.responder_key_distribution
             )
-            if not self.peer_ltk:
-                logger.error("peer_ltk is None")
-            peer_ltk_key = PairingKeys.Key(
-                value=self.peer_ltk or b'',
-                authenticated=authenticated,
-                ediv=self.peer_ediv,
-                rand=self.peer_rand,
-            )
-            if self.is_initiator:
-                keys.ltk_central = peer_ltk_key
-                keys.ltk_peripheral = our_ltk_key
-            else:
-                keys.ltk_central = our_ltk_key
-                keys.ltk_peripheral = peer_ltk_key
+            if our_distribution & KeyDistribution.ENC_KEY:
+                keys.ltk_peripheral = PairingKeys.Key(
+                    value=self.ltk,
+                    authenticated=authenticated,
+                    ediv=self.ltk_ediv,
+                    rand=self.ltk_rand,
+                )
+            if self.peer_ltk:
+                keys.ltk_central = PairingKeys.Key(
+                    value=self.peer_ltk,
+                    authenticated=authenticated,
+                    ediv=self.peer_ediv,
+                    rand=self.peer_rand,
+                )
         if self.peer_identity_resolving_key is not None:
             keys.irk = PairingKeys.Key(
                 value=self.peer_identity_resolving_key, authenticated=authenticated
@@ -1642,8 +1648,12 @@ class Session:
         self.stk = crypto.s1(self.tk, srand, mrand)
         logger.debug(f'STK = {self.stk.hex()}')
 
-        # Generate LTK
+        # Generate the LTK we may distribute, with its EDIV and Rand: a peer that
+        # bonds sends them back in LE Enable Encryption, and they identify the key
+        # when it asks for it (Core Vol 3, Part H, 2.4.2.1)
         self.ltk = crypto.r()
+        self.ltk_ediv = int.from_bytes(crypto.r()[:2], 'little')
+        self.ltk_rand = crypto.r()[:8]
 
         if self.is_initiator:
             self.start_encryption(self.stk)
