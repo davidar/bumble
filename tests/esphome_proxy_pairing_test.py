@@ -40,7 +40,6 @@ pytest.importorskip('noise')
 from aioesphomeapi import APIClient, BluetoothProxyFeature
 from aioesphomeapi.core import BluetoothGATTAPIError
 
-from bumble import smp
 from bumble.apps import esphome_api as A
 from bumble.apps import esphome_proxy as E
 from bumble.controller import Controller
@@ -189,59 +188,6 @@ class StaticPinDelegate(PairingDelegate):
         del number, digits
 
 
-@pytest.fixture(autouse=True)
-def random_ediv_rand(monkeypatch):
-    '''
-    Bumble's SMP distributes EDIV 0 / Rand 0 with a legacy LTK; a SoftDevice picks
-    random ones, and the central must send them back in LE Enable Encryption. Every
-    session in this module uses random ones.
-    '''
-    original = smp.Session.__init__
-
-    def init(self, *args, **kwargs):
-        original(self, *args, **kwargs)
-        self.ltk_ediv = int.from_bytes(os.urandom(2), 'little') | 1
-        self.ltk_rand = os.urandom(8)
-
-    def get_long_term_key(self, rand, ediv):
-        # The STK is asked for with EDIV 0 / Rand 0 (Core Vol 3, Part H, 2.4.4.1)
-        if not self.sc and not self.completed:
-            return self.stk if rand == bytes(8) and ediv == 0 else None
-        return self.ltk
-
-    monkeypatch.setattr(smp.Session, '__init__', init)
-    monkeypatch.setattr(smp.Session, 'get_long_term_key', get_long_term_key)
-
-
-def legacy_peripheral_ltk_lookup(device):
-    '''
-    Answer the LTK request as a legacy peripheral does: with its own distributed LTK,
-    only for the EDIV / Rand it handed out. (Device.get_long_term_key answers a
-    peripheral with the other side's key and ignores EDIV / Rand; the central role the
-    proxy uses is not affected.)
-    '''
-
-    async def get_long_term_key(connection_handle, rand, ediv):
-        connection = device.lookup_connection(connection_handle)
-        if connection is None:
-            return None
-        ltk = device.smp_manager.get_long_term_key(connection, rand, ediv)
-        if ltk is not None:
-            return ltk
-        keys = await device.keystore.get(str(connection.peer_address))
-        if keys is None:
-            return None
-        if keys.ltk is not None:
-            return keys.ltk.value if ediv == 0 and rand == bytes(8) else None
-        own = keys.ltk_central  # the responder's own key (smp.Session naming)
-        if own and own.ediv == ediv and own.rand == rand:
-            return own.value
-        return None
-
-    device.get_long_term_key = get_long_term_key
-    device.host.long_term_key_provider = get_long_term_key
-
-
 class StaticPinPeripheral:
     '''
     Legacy pairing only, display only, MITM, bonding, a static PIN, random static
@@ -271,7 +217,6 @@ class StaticPinPeripheral:
             identity_address_type=PairingConfig.AddressType.RANDOM,
         )
         self.device.keystore = JsonKeyStore('peripheral', str(keys_file))
-        legacy_peripheral_ltk_lookup(self.device)
         self.pairings = 0
         self.descriptor = Descriptor(
             SECURE_DESCRIPTOR,
@@ -660,6 +605,48 @@ async def test_api_pair_request_pairs(proxy_rig):
     assert response.paired and response.error == 0
     assert rig.peripheral.pairings == 1
     assert rig.host.connections[PERIPHERAL].is_encrypted
+
+
+async def test_api_secure_connections_passkey_pair_unpair(proxy_rig):
+    '''
+    LE Secure Connections passkey entry through the API: a pair request pairs with the
+    passkey on file (authenticated, SC LTK), the bond encrypts the next connection,
+    unpair deletes it, and the next pair request pairs again with the passkey.
+    '''
+    rig = await proxy_rig.start(sc=True)
+    handle, _ = await rig.connect()
+    response = await rig.client.bluetooth_device_pair(PERIPHERAL, timeout=15)
+    assert response.paired and response.error == 0
+    connection = rig.host.connections[PERIPHERAL]
+    assert connection.is_encrypted and connection.sc
+    keys = await rig.host.pairing.keys(connection)
+    assert keys is not None and keys.ltk is not None and keys.ltk.authenticated
+    assert keys.ltk_central is None and keys.ltk_peripheral is None
+    assert rig.peripheral.pairings == 1
+    assert await rig.client.bluetooth_gatt_read(PERIPHERAL, handle) == b'secret'
+
+    # Reconnect: encrypted with the SC bond before any GATT, no new pairing
+    await rig.disconnect()
+    handle, _ = await rig.connect()
+    connection = rig.host.connections[PERIPHERAL]
+    assert connection.is_encrypted and connection.sc
+    assert rig.counters()['encrypts'] == 1 and rig.peripheral.pairings == 1
+    await rig.client.bluetooth_gatt_write(PERIPHERAL, handle, b'sc', True)
+    assert rig.peripheral.characteristic.value == b'sc'
+
+    # Unpair while connected: our bond goes; the peripheral still holds its own
+    response = await rig.client.bluetooth_device_unpair(PERIPHERAL, timeout=5)
+    assert response.success and response.error == 0
+    assert await rig.host.pairing.keys(connection) is None
+    await rig.disconnect()
+
+    # Unbonded now: the next pair request runs passkey entry again
+    await rig.connect()
+    assert not rig.host.connections[PERIPHERAL].is_encrypted
+    response = await rig.client.bluetooth_device_pair(PERIPHERAL, timeout=15)
+    assert response.paired and response.error == 0
+    assert rig.peripheral.pairings == 2 and rig.counters()['pairs'] == 2
+    assert rig.host.connections[PERIPHERAL].sc
 
 
 async def test_api_wrong_passkey_is_an_authentication_failure(proxy_rig):
