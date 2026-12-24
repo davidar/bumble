@@ -4965,9 +4965,16 @@ class Device(utils.CompositeEventEmitter):
                     connection.ltk_security = (keys.ltk_central.authenticated, False)
                     return keys.ltk_central.value
 
-                if connection.role == hci.Role.PERIPHERAL and keys.ltk_peripheral:
-                    connection.ltk_security = (keys.ltk_peripheral.authenticated, False)
-                    return keys.ltk_peripheral.value
+                # A legacy LTK we distributed: only for the EDIV and Rand that
+                # identify it
+                if (
+                    connection.role == hci.Role.PERIPHERAL
+                    and (key := keys.ltk_peripheral) is not None
+                    and (key.ediv is None or key.ediv == ediv)
+                    and (key.rand is None or key.rand == rand)
+                ):
+                    connection.ltk_security = (key.authenticated, False)
+                    return key.value
         return None
 
     async def get_link_key(self, address: hci.Address) -> bytes | None:
