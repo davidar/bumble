@@ -28,7 +28,12 @@ discovery with handles, read, write, notify, disconnect).
 
 The transport is supervised: it is (re)opened with backoff, the HCI init re-run and
 scanning restarted; while it is away the scanner reads STOPPED and held connections are
-reported gone, but the API sessions stay up.
+reported gone, but the API sessions stay up. A watchdog also ends the session (and
+so resets the controller) when a transport that never closes by itself, such as
+UDP, loses the controller: a command unanswered for 5 s, a Read BD_ADDR probe
+(every 5 s) unanswered for 2 s, every ACL credit in flight with no Number Of
+Completed Packets for 5 s plus the longest supervision timeout, or a controller
+that rebooted (a NOP Command Complete or a Hardware Error event after the init).
 
 Pairing (unless --no-pairing): legacy or LE Secure Connections passkey entry as the
 central, with each peer's passkey from a private file (lines "ADDRESS PASSKEY" or
@@ -47,6 +52,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import datetime
 import ipaddress
 import json
 import logging
@@ -607,6 +613,327 @@ class Pairing:
         )
 
 
+# -----------------------------------------------------------------------------
+# HCI supervision: the probe watchdog, the controller-side tap, the board's UDP
+# address, the btsnoop log
+# -----------------------------------------------------------------------------
+# A transport with no end of its own (UDP: one H4 packet per datagram, nothing
+# around it) can lose a Command Complete, a Number Of Completed Packets or the
+# controller itself without the transport ever "closing". Bumble waits for a
+# command's answer for ever (response_timeout None) and never re-credits a lost
+# NOCP, so the proxy watches the HCI traffic itself and ends the session (the run
+# loop then reopens the transport: HCI Reset and the whole init) when:
+#   - a command stays unanswered longer than command_timeout (BlueZ: HCI_CMD_TIMEOUT
+#     2 s frees the credit, HCI_NCMD_TIMEOUT 4 s with no credit injects a hardware
+#     error, i.e. close and reopen; Zephyr: the command deadline purges the queue and
+#     asserts). After a timeout no further command is sent on that session (a
+#     controller with one command buffer, NimBLE, would be handed a second command);
+#   - the periodic probe (Read BD_ADDR every probe_interval) is not answered within
+#     probe_timeout: the controller or the board is gone;
+#   - every ACL credit is in flight and no NOCP has come for longer than
+#     acl_stall_timeout plus the longest supervision timeout of the live links
+#     (BlueZ's __check_timeout: only with the credit count at 0, and only after more
+#     than a supervision timeout, because a link to a vanished peer legitimately holds
+#     its packets until the controller reports the disconnection);
+#   - the controller rebooted: a Command Complete for opcode 0 (the NOP a controller
+#     sends once at start, Vol 4 Part E 4.4; NimBLE ble_transport_ll_init) after the
+#     init, or a Hardware Error event (BlueZ hci_error_reset: close and reopen).
+H4_COMMAND, H4_ACL, H4_EVENT = 0x01, 0x02, 0x04
+_EVT_DISCONNECTION_COMPLETE = 0x05
+_EVT_COMMAND_COMPLETE = 0x0E
+_EVT_COMMAND_STATUS = 0x0F
+_EVT_HARDWARE_ERROR = 0x10
+_EVT_NUMBER_OF_COMPLETED_PACKETS = 0x13
+_OP_READ_BUFFER_SIZE = 0x1005
+_OP_LE_READ_BUFFER_SIZE = 0x2002
+_OP_LE_SET_HOST_CHANNEL_CLASSIFICATION = 0x2014
+
+DEFAULT_PROBE_INTERVAL = 5.0
+DEFAULT_PROBE_TIMEOUT = 2.0
+DEFAULT_COMMAND_TIMEOUT = 5.0
+DEFAULT_ACL_STALL_TIMEOUT = 5.0
+DEFAULT_SNOOP_MAX_BYTES = 64 * 1024 * 1024
+
+
+class HciWatchdog:
+    '''
+    Pure state machine over the H4 packets of one session (no I/O, no clock of its
+    own: `now` is passed in). host_to_controller / controller_to_host feed it; the
+    latter returns a reason at once for a controller reboot; check(now) returns a
+    reason for a stuck command or an ACL stall; None means healthy.
+    '''
+
+    def __init__(
+        self,
+        command_timeout: float = DEFAULT_COMMAND_TIMEOUT,
+        acl_stall_timeout: float = DEFAULT_ACL_STALL_TIMEOUT,
+    ) -> None:
+        self.command_timeout = command_timeout
+        self.acl_stall_timeout = acl_stall_timeout
+        self.counters = dict(
+            commands=0, answers=0, acl_out=0, nocp=0, unsolicited_nop=0, hw_errors=0
+        )
+        self.reset()
+
+    def reset(self) -> None:
+        '''A new session: nothing outstanding, not armed (the boot NOP may still come).'''
+        self.armed = False
+        self.command: tuple[int, float] | None = None  # (opcode, sent at)
+        self.acl_credits: int | None = None  # learned from (LE) Read Buffer Size
+        self._le_credits: int | None = None
+        self._bredr_credits: int | None = None
+        self.in_flight: dict[int, int] = {}
+        self.exhausted_at: float | None = None
+        self.last_nocp: float | None = None
+
+    def arm(self) -> None:
+        '''The init is done: from now on a NOP Command Complete means a reboot.'''
+        self.armed = True
+
+    @property
+    def command_outstanding(self) -> bool:
+        return self.command is not None
+
+    @property
+    def acl_in_flight(self) -> int:
+        return sum(self.in_flight.values())
+
+    def _credits_exhausted(self) -> bool:
+        return self.acl_credits is not None and self.acl_in_flight >= self.acl_credits
+
+    def host_to_controller(self, packet: bytes, now: float) -> None:
+        if not packet:
+            return
+        kind = packet[0]
+        if kind == H4_COMMAND and len(packet) >= 3:
+            self.counters['commands'] += 1
+            self.command = (int.from_bytes(packet[1:3], 'little'), now)
+        elif kind == H4_ACL and len(packet) >= 3:
+            self.counters['acl_out'] += 1
+            handle = int.from_bytes(packet[1:3], 'little') & 0x0FFF
+            self.in_flight[handle] = self.in_flight.get(handle, 0) + 1
+            if self._credits_exhausted() and self.exhausted_at is None:
+                self.exhausted_at = now
+
+    def controller_to_host(self, packet: bytes, now: float) -> str | None:
+        if len(packet) < 3 or packet[0] != H4_EVENT:
+            return None
+        code, params = packet[1], packet[3:]
+        if code in (_EVT_COMMAND_COMPLETE, _EVT_COMMAND_STATUS):
+            opcode_at = 1 if code == _EVT_COMMAND_COMPLETE else 2
+            if len(params) < opcode_at + 2:
+                return None
+            opcode = int.from_bytes(params[opcode_at : opcode_at + 2], 'little')
+            if opcode == 0:
+                if code == _EVT_COMMAND_COMPLETE and self.armed:
+                    self.counters['unsolicited_nop'] += 1
+                    return 'controller rebooted (NOP Command Complete after the init)'
+                return None
+            self.counters['answers'] += 1
+            self.command = None
+            if code == _EVT_COMMAND_COMPLETE and len(params) >= 4 and params[3] == 0:
+                self._learn_buffers(opcode, params[3:])
+        elif code == _EVT_HARDWARE_ERROR:
+            self.counters['hw_errors'] += 1
+            return 'controller hardware error 0x%02x' % (params[0] if params else 0)
+        elif code == _EVT_NUMBER_OF_COMPLETED_PACKETS and params:
+            self.counters['nocp'] += 1
+            self.last_nocp = now
+            for k in range(params[0]):
+                entry = params[1 + 4 * k : 5 + 4 * k]
+                if len(entry) < 4:
+                    break
+                handle = int.from_bytes(entry[0:2], 'little') & 0x0FFF
+                done = int.from_bytes(entry[2:4], 'little')
+                if handle in self.in_flight:
+                    self.in_flight[handle] = max(0, self.in_flight[handle] - done)
+            if not self._credits_exhausted():
+                self.exhausted_at = None
+        elif code == _EVT_DISCONNECTION_COMPLETE and len(params) >= 3:
+            if params[0] == 0:  # the controller flushed that link's packets
+                self.in_flight.pop(int.from_bytes(params[1:3], 'little') & 0x0FFF, None)
+                if not self._credits_exhausted():
+                    self.exhausted_at = None
+        return None
+
+    def _learn_buffers(self, opcode: int, ret: bytes) -> None:
+        # ret starts with the status byte
+        if opcode == _OP_LE_READ_BUFFER_SIZE and len(ret) >= 4:
+            self._le_credits = ret[3] or None
+        elif opcode == _OP_READ_BUFFER_SIZE and len(ret) >= 6:
+            self._bredr_credits = int.from_bytes(ret[4:6], 'little') or None
+        # as Bumble: LE buffers when the controller has them, else the shared ones
+        self.acl_credits = self._le_credits or self._bredr_credits
+
+    def check(self, now: float, link_timeout: float = 0.0) -> str | None:
+        if self.command is not None and now - self.command[1] > self.command_timeout:
+            return 'command 0x%04x unanswered for %.1f s' % (
+                self.command[0],
+                now - self.command[1],
+            )
+        if self._credits_exhausted() and self.exhausted_at is not None:
+            since = max(self.exhausted_at, self.last_nocp or self.exhausted_at)
+            limit = self.acl_stall_timeout + link_timeout
+            if now - since > limit:
+                return 'ACL stalled: %d/%d credits in flight, no NOCP for %.1f s' % (
+                    self.acl_in_flight,
+                    self.acl_credits,
+                    now - since,
+                )
+        return None
+
+
+class _TappedTransport:
+    '''
+    Wraps a Bumble transport's source and sink so every H4 packet is seen by
+    on_rx (controller to host) and on_tx (host to controller) before it goes on.
+    '''
+
+    class Source:
+        def __init__(self, source, on_rx: Callable[[bytes], None]) -> None:
+            self.source = source
+            self.on_rx = on_rx
+            self.sink = None
+            self.terminated = source.terminated
+
+        @property
+        def metadata(self) -> dict[str, Any]:
+            return getattr(self.source, 'metadata', {})
+
+        def set_packet_sink(self, sink) -> None:
+            self.sink = sink
+            self.source.set_packet_sink(self)
+
+        def on_packet(self, packet: bytes) -> None:
+            try:
+                self.on_rx(bytes(packet))
+            except Exception:  # pylint: disable=broad-except
+                logger.exception('hci tap')
+            if self.sink:
+                self.sink.on_packet(packet)
+
+        def on_transport_lost(self) -> None:
+            if hasattr(self.sink, 'on_transport_lost'):
+                self.sink.on_transport_lost()
+
+    class Sink:
+        def __init__(self, sink, on_tx: Callable[[bytes], None]) -> None:
+            self.sink = sink
+            self.on_tx = on_tx
+
+        def on_packet(self, packet: bytes) -> None:
+            try:
+                self.on_tx(bytes(packet))
+            except Exception:  # pylint: disable=broad-except
+                logger.exception('hci tap')
+            self.sink.on_packet(packet)
+
+    def __init__(self, transport, on_rx, on_tx) -> None:
+        self.transport = transport
+        self.source = self.Source(transport.source, on_rx)
+        self.sink = self.Sink(transport.sink, on_tx)
+
+    async def close(self) -> None:
+        await self.transport.close()
+
+
+class RotatingBtSnoop:
+    '''
+    One btsnoop file (RFC 1761 framing, Wireshark reads it) for the life of the
+    proxy, across sessions: Bumble's BUMBLE_SNOOPER opens its file per transport,
+    so a reconnect would truncate it. At max_bytes the file is renamed to
+    PATH.1 (one old file kept) and a new one started. The path takes str.format
+    fields now and pid, like BUMBLE_SNOOPER's.
+    '''
+
+    def __init__(self, path: str, max_bytes: int = DEFAULT_SNOOP_MAX_BYTES) -> None:
+        self.path = path.format(now=datetime.datetime.now(), pid=os.getpid())
+        self.max_bytes = max_bytes
+        self.file = None
+        self.snooper = None
+        self.records = 0
+        self._open()
+
+    def _open(self) -> None:
+        from bumble.snoop import BtSnooper  # pylint: disable=import-outside-toplevel
+
+        self.file = open(self.path, 'wb')  # pylint: disable=consider-using-with
+        self.snooper = BtSnooper(self.file)
+
+    def snoop(self, packet: bytes, to_controller: bool) -> None:
+        from bumble.snoop import Snooper  # pylint: disable=import-outside-toplevel
+
+        assert self.snooper is not None and self.file is not None
+        self.snooper.snoop(
+            packet,
+            Snooper.Direction.HOST_TO_CONTROLLER
+            if to_controller
+            else Snooper.Direction.CONTROLLER_TO_HOST,
+        )
+        self.file.flush()
+        self.records += 1
+        if self.max_bytes and self.file.tell() >= self.max_bytes:
+            self.file.close()
+            os.replace(self.path, self.path + '.1')
+            self._open()
+
+    def close(self) -> None:
+        if self.file:
+            self.file.close()
+            self.file = None
+
+
+def link_local_from_mac(mac: str) -> str:
+    '''The IPv6 link-local address of a MAC (modified EUI-64, RFC 4291 2.5.1).'''
+    b = bytes.fromhex(mac.replace(':', '').replace('-', ''))
+    if len(b) != 6:
+        raise ValueError('MAC: 6 bytes')
+    eui = bytes([b[0] ^ 0x02]) + b[1:3] + b'\xff\xfe' + b[3:6]
+    return str(ipaddress.IPv6Address(b'\xfe\x80' + bytes(6) + eui))
+
+
+def netdev_with_mac(mac: str, sys_class_net: str = '/sys/class/net') -> str | None:
+    '''The name of the network interface whose address is `mac`, or None.'''
+    want = mac.lower().replace('-', ':')
+    try:
+        names = sorted(os.listdir(sys_class_net))
+    except OSError:
+        return None
+    for name in names:
+        try:
+            with open(os.path.join(sys_class_net, name, 'address'), encoding='ascii') as f:
+                if f.read().strip().lower() == want:
+                    return name
+        except OSError:
+            continue
+    return None
+
+
+def udp_board_transport(
+    host_mac: str,
+    board_address: str,
+    local_port: int,
+    remote_port: int,
+    sys_class_net: str = '/sys/class/net',
+) -> str | None:
+    '''
+    Bumble's UDP transport spec for a board reached over a USB network interface:
+    `udp::::LPORT,ADDR%IFACE:RPORT`, the interface found by the host side's MAC.
+    Unbracketed on purpose: Bumble splits each half with rsplit(':', 1) and
+    getaddrinfo refuses a bracketed host. A link-local board address needs the
+    zone; None while the interface does not exist (board down, not enumerated).
+    '''
+    address = ipaddress.IPv6Address(board_address.split('%')[0])
+    if address.is_link_local:
+        iface = netdev_with_mac(host_mac, sys_class_net)
+        if iface is None:
+            return None
+        remote = f'{address}%{iface}'
+    else:
+        remote = str(address)
+    return f'udp::::{local_port},{remote}:{remote_port}'
+
+
 class BluetoothHost:
     '''
     A Bumble Device on a supervised HCI transport: waits for a Unix socket path to
@@ -619,13 +946,24 @@ class BluetoothHost:
     for insufficient authentication / encryption secures the link (stored key, or
     pairing with the passkey on file) and is retried once.
 
+    Supervision (probe_interval > 0): an HciWatchdog sees every H4 packet; a probe
+    (Read BD_ADDR) goes out every probe_interval seconds while no command is in
+    flight; a stuck command, an unanswered probe, an ACL stall or a controller
+    reboot ends the session, and the run loop reopens the transport (HCI Reset and
+    init). `transport` may be a callable returning the spec, or None while the
+    controller is not reachable (e.g. a USB network interface not up yet); it is
+    called before every session. channel_map (5 bytes, LE Set Host Channel
+    Classification) is sent after every HCI Reset. snoop_file writes a btsnoop log
+    of the whole run (RotatingBtSnoop).
+
     Callbacks: on_advertisements([(address, address_type, rssi, data)]),
-    on_state(state, mode), on_disconnection(address, reason), on_ready(bool).
+    on_state(state, mode), on_disconnection(address, reason), on_ready(bool),
+    on_watchdog(reason).
     '''
 
     def __init__(
         self,
-        transport: str,
+        transport: str | Callable[[], str | None],
         address: str,
         device_name: str = 'Bumble',
         configured_mode: int = M_PASSIVE,
@@ -636,8 +974,24 @@ class BluetoothHost:
         scan_interval: int = 60,
         scan_window: int = 60,
         pairing: Pairing | None = None,
+        probe_interval: float = DEFAULT_PROBE_INTERVAL,
+        probe_timeout: float = DEFAULT_PROBE_TIMEOUT,
+        command_timeout: float = DEFAULT_COMMAND_TIMEOUT,
+        acl_stall_timeout: float = DEFAULT_ACL_STALL_TIMEOUT,
+        channel_map: bytes | None = None,
+        snoop_file: str | None = None,
+        snoop_max_bytes: int = DEFAULT_SNOOP_MAX_BYTES,
     ) -> None:
-        self.transport = transport
+        if channel_map is not None and len(channel_map) != 5:
+            raise ValueError('channel_map: 5 bytes')
+        self.transport_source = transport
+        self.transport = transport if isinstance(transport, str) else ''
+        self.probe_interval = probe_interval
+        self.probe_timeout = probe_timeout
+        self.channel_map = channel_map
+        self.watchdog = HciWatchdog(command_timeout, acl_stall_timeout)
+        self.snoop = RotatingBtSnoop(snoop_file, snoop_max_bytes) if snoop_file else None
+        self._session_end: asyncio.Future | None = None
         self.pairing = pairing
         self.address = address
         self.device_name = device_name
@@ -659,12 +1013,23 @@ class BluetoothHost:
         self._scan_pause = 0
         self._stopping = False
         self._mode_task: asyncio.Task | None = None
-        self.counters = dict(sessions=0, failures=0, resets=0, cancels=0)
+        self.counters = dict(
+            sessions=0,
+            failures=0,
+            resets=0,
+            cancels=0,
+            probes=0,
+            probe_failures=0,
+            watchdog_ends=0,
+            chanmap_errors=0,
+        )
         self.last_error: str | None = None
+        self.last_watchdog: str | None = None
         self.on_advertisements: Callable[[list], None] = lambda advertisements: None
         self.on_state: Callable[[int, int], None] = lambda state, mode: None
         self.on_disconnection: Callable[[int, int], None] = lambda a, reason: None
         self.on_ready: Callable[[bool], None] = lambda ready: None
+        self.on_watchdog: Callable[[str], None] = lambda reason: None
 
     # Kept as attributes for callers that read them directly
     sessions = property(lambda self: self.counters['sessions'])
@@ -685,6 +1050,16 @@ class BluetoothHost:
             bd_addr=self.bd_addr,
             connections=[mac_str(a) for a in self.connections],
             last_error=self.last_error,
+            last_watchdog=self.last_watchdog,
+            watchdog=dict(
+                self.watchdog.counters,
+                command_outstanding=self.watchdog.command_outstanding,
+                acl_in_flight=self.watchdog.acl_in_flight,
+                acl_credits=self.watchdog.acl_credits,
+            ),
+            snoop=dict(path=self.snoop.path, records=self.snoop.records)
+            if self.snoop
+            else None,
             **self.counters,
         )
         if self.pairing is not None:
@@ -698,6 +1073,18 @@ class BluetoothHost:
     def stop(self) -> None:
         self._stopping = True
 
+    def _resolve(self) -> str | None:
+        if isinstance(self.transport_source, str):
+            return self.transport_source
+        try:
+            spec = self.transport_source()
+        except Exception as error:  # pylint: disable=broad-except
+            logger.warning('hci: transport lookup failed: %s', error)
+            spec = None
+        if spec:
+            self.transport = spec
+        return spec
+
     def _socket_path(self) -> str | None:
         scheme, _, rest = self.transport.partition(':')
         if scheme in ('unix', 'unix-client') and rest and not rest.startswith('@'):
@@ -707,11 +1094,12 @@ class BluetoothHost:
     async def run(self) -> None:
         delay = self.min_retry
         waiting_logged = False
-        path = self._socket_path()
         while not self._stopping:
-            if path and not os.path.exists(path):
+            spec = self._resolve()
+            path = self._socket_path() if spec else None
+            if spec is None or (path and not os.path.exists(path)):
                 if not waiting_logged:
-                    logger.info('hci: waiting for %s', path)
+                    logger.info('hci: waiting for %s', path or 'the controller')
                     waiting_logged = True
                 await asyncio.sleep(min(delay, 1.0))
                 continue
@@ -733,9 +1121,88 @@ class BluetoothHost:
             logger.info('hci: reconnecting in %.1f s', delay)
             await asyncio.sleep(delay)
 
+    def _tap_rx(self, packet: bytes) -> None:
+        if self.snoop:
+            self.snoop.snoop(packet, to_controller=False)
+        reason = self.watchdog.controller_to_host(packet, time.monotonic())
+        if reason:
+            self._end_session(reason)
+
+    def _tap_tx(self, packet: bytes) -> None:
+        if self.snoop:
+            self.snoop.snoop(packet, to_controller=True)
+        self.watchdog.host_to_controller(packet, time.monotonic())
+
+    def _end_session(self, reason: str) -> None:
+        end = self._session_end
+        if end is not None and not end.done():
+            end.set_result(reason)
+
+    def _link_timeout(self) -> float:
+        '''The longest supervision timeout of the live links, in seconds.'''
+        longest = 0.0
+        for connection in list(self.connections.values()):
+            parameters = getattr(connection, 'parameters', None)
+            timeout = getattr(parameters, 'supervision_timeout', 0) or 0
+            longest = max(longest, float(timeout) / 1000.0)
+        return longest
+
+    async def _probe(self, device: Device) -> str | None:
+        '''One probe: None when the controller answered (any status).'''
+        self.counters['probes'] += 1
+        try:
+            # The outer bound also covers waiting for the command semaphore behind
+            # a command that never completes (check() names that one).
+            await asyncio.wait_for(
+                device.host.send_command(
+                    hci.HCI_Read_BD_ADDR_Command(),
+                    response_timeout=self.probe_timeout,
+                ),
+                self.probe_timeout + self.watchdog.command_timeout,
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            self.counters['probe_failures'] += 1
+            return self.watchdog.check(time.monotonic()) or (
+                'probe (Read BD_ADDR) unanswered for %.1f s' % self.probe_timeout
+            )
+        except hci.HCI_Error:
+            pass  # answered: the controller is alive
+        return None
+
+    async def _supervise(self, device: Device) -> str:
+        '''Returns the reason the session must end (runs until then).'''
+        while True:
+            await asyncio.sleep(self.probe_interval)
+            reason = self.watchdog.check(time.monotonic(), self._link_timeout())
+            if reason:
+                return reason
+            if self.watchdog.command_outstanding:
+                continue  # one in flight: check() ends the session if it never ends
+            reason = await self._probe(device)
+            if reason:
+                return reason
+
+    async def _set_channel_map(self, device: Device) -> None:
+        if self.channel_map is None:
+            return
+        command = hci.HCI_SyncCommand(
+            self.channel_map, op_code=_OP_LE_SET_HOST_CHANNEL_CLASSIFICATION
+        )
+        try:
+            await device.host.send_command(
+                command, check_result=True, response_timeout=self.init_timeout
+            )
+        except (hci.HCI_Error, core.BaseBumbleError) as error:
+            self.counters['chanmap_errors'] += 1
+            logger.warning('hci: host channel classification refused: %s', error)
+
     async def _session(self) -> bool:
         self._set_state(S_STARTING)
+        self.watchdog.reset()
+        self._session_end = asyncio.get_running_loop().create_future()
         transport = await open_transport(self.transport)
+        transport = _TappedTransport(transport, self._tap_rx, self._tap_tx)
+        supervisor: asyncio.Future | None = None
         try:
             device = Device.with_hci(
                 self.device_name,
@@ -747,7 +1214,12 @@ class BluetoothHost:
             if self.pairing is not None:
                 self.pairing.attach(device, self.address)
             terminated = transport.source.terminated
-            power_on = asyncio.ensure_future(device.power_on())
+
+            async def init() -> None:
+                await device.power_on()
+                await self._set_channel_map(device)
+
+            power_on = asyncio.ensure_future(init())
             done, _ = await asyncio.wait(
                 {power_on, terminated},
                 timeout=self.init_timeout,
@@ -775,16 +1247,46 @@ class BluetoothHost:
                 self.sessions,
                 self.bd_addr or 'none',
             )
+            self.watchdog.arm()
             self.on_ready(True)
             await self._start_scan()
             self._set_state(S_RUNNING)
+            waits = {terminated, self._session_end}
+            if self.probe_interval > 0:
+                supervisor = asyncio.ensure_future(self._supervise(device))
+                waits.add(supervisor)
+            done, _ = await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+            reason = None
+            if self._session_end in done:
+                reason = self._session_end.result()
+            elif supervisor is not None and supervisor in done:
+                reason = supervisor.result()
+            if reason:
+                self.counters['watchdog_ends'] += 1
+                self.last_watchdog = reason
+                logger.warning('hci: watchdog: %s; new session (HCI Reset)', reason)
+                # As a lost transport: a command still waiting fails (no further
+                # command goes out on this session) and Bumble flushes its links.
+                device.host.on_transport_lost()
+                try:
+                    self.on_watchdog(reason)
+                except Exception:  # pylint: disable=broad-except
+                    logger.exception('on_watchdog')
+                return True
             try:
-                await terminated
+                terminated.result()
             except Exception as error:  # pylint: disable=broad-except
                 logger.info('hci: transport ended: %s', error)
             logger.warning('hci: transport %s lost', self.transport)
             return True
         finally:
+            self._session_end = None
+            if supervisor is not None and not supervisor.done():
+                supervisor.cancel()
+                try:
+                    await supervisor
+                except BaseException:  # pylint: disable=broad-except
+                    pass
             try:
                 await transport.close()
             except Exception:  # pylint: disable=broad-except
@@ -888,6 +1390,7 @@ class BluetoothHost:
             self.on_disconnection(address, E_LOCAL_HOST)
         self.scanning = False
         await device.power_on()  # HCI Reset + init
+        await self._set_channel_map(device)
         # Device.power_on does not reset the host-side state of a live device.
         device.scanning = False
         device.host.connections.clear()
@@ -1983,6 +2486,11 @@ TRANSPORT is any Bumble transport spec, for example:
   tcp-client:127.0.0.1:9000      H4 over TCP
   unix:/run/user/1000/hci.sock   H4 over a Unix socket (waited for if absent)
   hci-socket:0                   Linux HCI user channel
+  udp::::5002,fe80::1%usb0:5002  H4 over UDP, one packet per datagram (IPv6 hosts
+                                 unbracketed; a link-local one with its zone)
+  udp-netdev                     H4 over UDP to --board-address on the interface
+                                 whose MAC is --netdev-mac (looked up before every
+                                 session; waited for while absent)
 '''
 )
 @click.argument('transport')
@@ -2028,6 +2536,26 @@ TRANSPORT is any Bumble transport spec, for example:
     '--bond-file', help='Bond store, kept 0600 (default: STATE_DIR/bonds.json)'
 )
 @click.option('--no-pairing', is_flag=True, help='Refuse pairing; no PAIRING feature')
+@click.option('--netdev-mac', help='udp-netdev: MAC of this host\'s interface to the board')
+@click.option('--board-address', help='udp-netdev: the board\'s IPv6 address')
+@click.option('--udp-local-port', type=int, default=5002, show_default=True)
+@click.option('--udp-remote-port', type=int, default=5002, show_default=True)
+@click.option(
+    '--probe-interval',
+    type=float,
+    default=DEFAULT_PROBE_INTERVAL,
+    show_default=True,
+    help='Seconds between watchdog probes (Read BD_ADDR); 0 turns supervision off',
+)
+@click.option(
+    '--channel-map',
+    help='10 hex digits: LE Set Host Channel Classification sent after every Reset',
+)
+@click.option(
+    '--snoop-file',
+    help='btsnoop log of all HCI traffic (str.format fields now, pid; '
+    'rotated to FILE.1 at 64 MiB)',
+)
 def main(
     transport,
     bind,
@@ -2052,6 +2580,13 @@ def main(
     passkey_file,
     bond_file,
     no_pairing,
+    netdev_mac,
+    board_address,
+    udp_local_port,
+    udp_remote_port,
+    probe_interval,
+    channel_map,
+    snoop_file,
 ):
     '''ESPHome Bluetooth proxy for Home Assistant on the controller at TRANSPORT.'''
     if pb is None:
@@ -2069,8 +2604,20 @@ def main(
             passkey_file or os.path.join(state_dir, 'passkeys'),
             bond_file or os.path.join(state_dir, 'bonds.json'),
         )
+    if transport == 'udp-netdev':
+        if not (netdev_mac and board_address):
+            raise click.UsageError('udp-netdev needs --netdev-mac and --board-address')
+
+        def transport() -> str | None:  # pylint: disable=function-redefined
+            return udp_board_transport(
+                netdev_mac, board_address, udp_local_port, udp_remote_port
+            )
+
     host = BluetoothHost(
         transport,
+        probe_interval=probe_interval,
+        channel_map=bytes.fromhex(channel_map) if channel_map else None,
+        snoop_file=snoop_file,
         address=address or state.static_address(),
         device_name=name,
         configured_mode=M_ACTIVE if active else M_PASSIVE,
