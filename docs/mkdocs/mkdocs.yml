@@ -52,6 +52,7 @@ nav:
     - Speaker: apps_and_tools/speaker.md
     - HCI Bridge: apps_and_tools/hci_bridge.md
     - Golden Gate Bridge: apps_and_tools/gg_bridge.md
+    - ESPHome Proxy: apps_and_tools/esphome_proxy.md
     - Show: apps_and_tools/show.md
     - GATT Dump: apps_and_tools/gatt_dump.md
     - Pair: apps_and_tools/pair.md

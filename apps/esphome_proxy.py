@@ -1,0 +1,1592 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""
+ESPHome Bluetooth proxy: a bridge between Home Assistant and any HCI controller that
+Bumble can open.
+
+    Home Assistant (ESPHome integration, bleak-esphome)
+        --TCP 6053, ESPHome native API, Noise--> bumble-esphome-proxy
+        --HCI (any Bumble transport)--> controller
+
+The proxy speaks the ESPHome native API the way an ESP32 running ESPHome's
+`bluetooth_proxy` does, so Home Assistant adds it as an ESPHome device, which then
+serves as a remote Bluetooth scanner with connection slots: passive (and on request
+active) scanning forwarded as raw advertisements, and GATT connections (connect,
+discovery with handles, read, write, notify, disconnect).
+
+The transport is supervised: it is (re)opened with backoff, the HCI init re-run and
+scanning restarted; while it is away the scanner reads STOPPED and held connections are
+reported gone, but the API sessions stay up.
+
+Needs the `esphome` extra: pip install "bumble[esphome]".
+"""
+
+# -----------------------------------------------------------------------------
+# Imports
+# -----------------------------------------------------------------------------
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import ipaddress
+import json
+import logging
+import os
+import signal
+import socket
+import subprocess
+import time
+from collections.abc import Callable
+from typing import Any
+
+import click
+
+import bumble.logging
+from bumble import core, hci
+from bumble.device import Device
+from bumble.transport import open_transport
+
+try:
+    from aioesphomeapi import api_pb2 as pb
+    from aioesphomeapi.core import MESSAGE_TYPE_TO_PROTO
+except ImportError:  # the `esphome` extra is not installed
+    pb = None
+    MESSAGE_TYPE_TO_PROTO = {}
+
+# pylint: disable=wrong-import-position
+from bumble.apps.esphome_api import (  # noqa: E402
+    API_MAJOR,
+    API_MINOR,
+    E_COMMAND_DISALLOWED,
+    E_CONNECTION_LIMIT,
+    E_CONNECTION_TIMEOUT,
+    E_FAILED_TO_ESTABLISH,
+    E_GATT_ERROR,
+    E_LOCAL_HOST,
+    E_NOT_CONNECTED,
+    ESPHOME_VERSION,
+    FEATURES,
+    M_ACTIVE,
+    M_PASSIVE,
+    NOISE_NAME,
+    R_CLEAR_CACHE,
+    R_CONNECT,
+    R_CONNECT_V3_WITH_CACHE,
+    R_CONNECT_V3_WITHOUT_CACHE,
+    R_DISCONNECT,
+    R_PAIR,
+    R_UNPAIR,
+    S_IDLE,
+    S_RUNNING,
+    S_STARTING,
+    S_STOPPED,
+    SUBSCRIBE_RAW,
+    FrameError,
+    NoiseCodec,
+    PlainCodec,
+    load_or_create_key,
+    mac_int,
+    mac_str,
+    uuid_split,
+)
+
+# -----------------------------------------------------------------------------
+# Logging
+# -----------------------------------------------------------------------------
+logger = logging.getLogger(__name__)
+
+# -----------------------------------------------------------------------------
+# Constants
+# -----------------------------------------------------------------------------
+DEFAULT_PORT = 6053
+# Below Home Assistant's own 20 s: HA hears an honest CONNECTION_TIMEOUT rather than
+# giving up and disconnecting.
+DEFAULT_CONNECT_TIMEOUT = 15.0
+ADVERTISEMENT_BATCH = 16  # per BluetoothLERawAdvertisementsResponse, as ESPHome
+ADVERTISEMENT_FLUSH = 0.1  # seconds
+
+
+def default_state_dir() -> str:
+    base = os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config')
+    return os.path.join(base, 'bumble-esphome-proxy')
+
+
+# -----------------------------------------------------------------------------
+# Identity
+# -----------------------------------------------------------------------------
+@dataclasses.dataclass
+class DeviceIdentity:
+    '''What the proxy tells Home Assistant about itself.'''
+
+    name: str
+    mac: str  # the device MAC Home Assistant keys its config entry on
+    bt_mac: str | None = None  # scanner source address; None: the controller's
+    friendly_name: str | None = None
+    suggested_area: str = ''
+    model: str = 'Bumble ESPHome proxy'
+    manufacturer: str = 'Bumble'
+    project_name: str = 'bumble.esphome_proxy'
+    project_version: str = '1.0'
+    esphome_version: str = ESPHOME_VERSION
+    mdns_board: str = 'bumble'
+    mdns_network: str = 'ethernet'
+
+
+def _random_mac(mask: int, bits: int) -> str:
+    value = bytearray(os.urandom(6))
+    value[0] = (value[0] & mask) | bits
+    return mac_str(int.from_bytes(bytes(value), 'big'))
+
+
+class StateFile:
+    '''
+    Values generated once and kept (JSON): the device MAC (locally administered) and
+    the static random address used to scan and connect, so that a restart keeps the
+    same Home Assistant device.
+    '''
+
+    def __init__(self, path: str) -> None:
+        self.path = os.path.expanduser(path)
+        self.data: dict[str, str] = {}
+        if os.path.exists(self.path):
+            with open(self.path, encoding='utf-8') as file:
+                self.data = json.load(file)
+
+    def get(self, key: str, make: Callable[[], str]) -> str:
+        if key not in self.data:
+            self.data[key] = make()
+            directory = os.path.dirname(self.path)
+            if directory:
+                os.makedirs(directory, mode=0o700, exist_ok=True)
+            temporary = self.path + '.tmp'
+            with open(temporary, 'w', encoding='utf-8') as file:
+                json.dump(self.data, file, indent=1)
+            os.replace(temporary, self.path)
+        return self.data[key]
+
+    def device_mac(self) -> str:
+        return self.get('mac', lambda: _random_mac(0xFC, 0x02))
+
+    def static_address(self) -> str:
+        return self.get('address', lambda: _random_mac(0x3F, 0xC0))
+
+
+# -----------------------------------------------------------------------------
+# The Bluetooth side
+# -----------------------------------------------------------------------------
+@dataclasses.dataclass
+class GattDescriptor:
+    uuid: str
+    handle: int
+
+
+@dataclasses.dataclass
+class GattCharacteristic:
+    uuid: str
+    handle: int  # the value handle
+    properties: int
+    descriptors: list[GattDescriptor] = dataclasses.field(default_factory=list)
+
+
+@dataclasses.dataclass
+class GattService:
+    uuid: str
+    handle: int  # the start handle
+    characteristics: list[GattCharacteristic] = dataclasses.field(default_factory=list)
+
+
+class HostError(Exception):
+    '''An error for the API client, with the code it is reported with.'''
+
+    def __init__(self, code: int, text: str = '') -> None:
+        super().__init__(text or f'error 0x{code:x}')
+        self.code = code
+
+
+def _error_code(error: BaseException) -> int | None:
+    code = getattr(error, 'error_code', None)
+    try:
+        return int(code) if code is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _uuid_string(uuid: core.UUID) -> str:
+    '''Any UUID as the lower-case 128-bit string the API clients expect.'''
+    text = bytes(reversed(uuid.uuid_128_bytes)).hex()
+    return f'{text[:8]}-{text[8:12]}-{text[12:16]}-{text[16:20]}-{text[20:]}'
+
+
+class BluetoothHost:
+    '''
+    A Bumble Device on a supervised HCI transport: waits for a Unix socket path to
+    appear, opens the transport, runs the HCI init, scans; when the transport ends,
+    every connection is reported gone and the scanner stopped, and it retries with
+    backoff (min_retry doubling up to max_retry, back to min_retry after a session that
+    got through the init).
+
+    Callbacks: on_advertisements([(address, address_type, rssi, data)]),
+    on_state(state, mode), on_disconnection(address, reason), on_ready(bool).
+    '''
+
+    def __init__(
+        self,
+        transport: str,
+        address: str,
+        device_name: str = 'Bumble',
+        configured_mode: int = M_PASSIVE,
+        init_timeout: float = 30.0,
+        min_retry: float = 0.5,
+        max_retry: float = 10.0,
+        mtu: int = 247,
+        scan_interval: int = 60,
+        scan_window: int = 60,
+    ) -> None:
+        self.transport = transport
+        self.address = address
+        self.device_name = device_name
+        self.init_timeout = init_timeout
+        self.min_retry = min_retry
+        self.max_retry = max_retry
+        self.mtu = mtu
+        self.scan_interval = scan_interval
+        self.scan_window = scan_window
+        self.configured_mode = self.mode = configured_mode
+        self.state = S_IDLE
+        self.ready = False
+        self.bd_addr: str | None = None
+        self.device: Device | None = None
+        self.connections: dict[int, Any] = {}
+        self.subscribers: dict[tuple[int, int], Callable[[bytes], None]] = {}
+        self.connect_lock = asyncio.Lock()
+        self.scanning = False
+        self._scan_pause = 0
+        self._stopping = False
+        self._mode_task: asyncio.Task | None = None
+        self.counters = dict(sessions=0, failures=0, resets=0, cancels=0)
+        self.last_error: str | None = None
+        self.on_advertisements: Callable[[list], None] = lambda advertisements: None
+        self.on_state: Callable[[int, int], None] = lambda state, mode: None
+        self.on_disconnection: Callable[[int, int], None] = lambda a, reason: None
+        self.on_ready: Callable[[bool], None] = lambda ready: None
+
+    # Kept as attributes for callers that read them directly
+    sessions = property(lambda self: self.counters['sessions'])
+    resets = property(lambda self: self.counters['resets'])
+    cancels = property(lambda self: self.counters['cancels'])
+
+    def status(self) -> dict[str, Any]:
+        return dict(
+            transport=self.transport,
+            ready=self.ready,
+            state=self.state,
+            mode=self.mode,
+            scanning=self.scanning,
+            bd_addr=self.bd_addr,
+            connections=[mac_str(a) for a in self.connections],
+            last_error=self.last_error,
+            **self.counters,
+        )
+
+    def _set_state(self, state: int) -> None:
+        self.state = state
+        self.on_state(state, self.mode)
+
+    def stop(self) -> None:
+        self._stopping = True
+
+    def _socket_path(self) -> str | None:
+        scheme, _, rest = self.transport.partition(':')
+        if scheme in ('unix', 'unix-client') and rest and not rest.startswith('@'):
+            return rest.split(',')[0]
+        return None
+
+    async def run(self) -> None:
+        delay = self.min_retry
+        waiting_logged = False
+        path = self._socket_path()
+        while not self._stopping:
+            if path and not os.path.exists(path):
+                if not waiting_logged:
+                    logger.info('hci: waiting for %s', path)
+                    waiting_logged = True
+                await asyncio.sleep(min(delay, 1.0))
+                continue
+            waiting_logged = False
+            initialized = False
+            try:
+                initialized = await self._session()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # pylint: disable=broad-except
+                self.counters['failures'] += 1
+                self.last_error = f'{type(error).__name__}: {error}'
+                logger.warning('hci: session failed: %s', self.last_error)
+            finally:
+                self._lost()
+            if self._stopping:
+                break
+            delay = self.min_retry if initialized else min(delay * 2, self.max_retry)
+            logger.info('hci: reconnecting in %.1f s', delay)
+            await asyncio.sleep(delay)
+
+    async def _session(self) -> bool:
+        self._set_state(S_STARTING)
+        transport = await open_transport(self.transport)
+        try:
+            device = Device.with_hci(
+                self.device_name,
+                hci.Address(self.address),
+                transport.source,
+                transport.sink,
+            )
+            device.on(device.EVENT_ADVERTISEMENT, self._on_advertisement)
+            terminated = transport.source.terminated
+            power_on = asyncio.ensure_future(device.power_on())
+            done, _ = await asyncio.wait(
+                {power_on, terminated},
+                timeout=self.init_timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if power_on not in done:
+                power_on.cancel()
+                raise ConnectionError(
+                    'transport closed during the HCI init (another host on it?)'
+                    if terminated in done
+                    else 'HCI init timed out'
+                )
+            power_on.result()
+            public = device.public_address
+            self.bd_addr = (
+                public.to_string(with_type_qualifier=False)
+                if public != hci.Address.ANY
+                else None
+            )
+            self.device = device
+            self.counters['sessions'] += 1
+            self.ready = True
+            logger.info(
+                'hci: controller up (session %d, address %s)',
+                self.sessions,
+                self.bd_addr or 'none',
+            )
+            self.on_ready(True)
+            await self._start_scan()
+            self._set_state(S_RUNNING)
+            try:
+                await terminated
+            except Exception as error:  # pylint: disable=broad-except
+                logger.info('hci: transport ended: %s', error)
+            logger.warning('hci: transport %s lost', self.transport)
+            return True
+        finally:
+            try:
+                await transport.close()
+            except Exception:  # pylint: disable=broad-except
+                pass
+
+    def _lost(self) -> None:
+        was_ready = self.ready
+        self.ready = False
+        self.device = None
+        self.scanning = False
+        self._scan_pause = 0
+        connections, self.connections = self.connections, {}
+        self.subscribers.clear()
+        for address in connections:
+            self.on_disconnection(address, E_LOCAL_HOST)
+        if was_ready:
+            self.on_ready(False)
+        self._set_state(S_STOPPED)
+
+    def _on_advertisement(self, advertisement) -> None:
+        address = advertisement.address
+        try:
+            self.on_advertisements(
+                [
+                    (
+                        int.from_bytes(bytes(address.address_bytes), 'little'),
+                        int(address.address_type) & 3,
+                        int(advertisement.rssi),
+                        bytes(advertisement.data_bytes),
+                    )
+                ]
+            )
+        except Exception:  # pylint: disable=broad-except
+            logger.exception('advertisement')
+
+    # Scanning
+    async def _start_scan(self) -> None:
+        device = self.device
+        if device is None or self._scan_pause:
+            return
+        if self.scanning:
+            await device.stop_scanning()
+            self.scanning = False
+        for attempt in (1, 2, 3):
+            try:
+                await device.start_scanning(
+                    active=self.mode == M_ACTIVE,
+                    filter_duplicates=False,
+                    scan_interval=self.scan_interval,
+                    scan_window=self.scan_window,
+                )
+                break
+            except (core.BaseBumbleError, hci.HCI_Error) as error:
+                # COMMAND_DISALLOWED from LE Set Scan Parameters: the controller still
+                # has scanning enabled (a mode change racing a fresh session's scan
+                # start); disable it and try once more. Refused again: the controller
+                # is stuck in another state (an initiation it did not end): reset it.
+                if attempt == 3:
+                    raise
+                if attempt == 2:
+                    if _error_code(error) != E_COMMAND_DISALLOWED:
+                        raise
+                    await self._reset_controller('scan start refused twice')
+                    continue
+                try:
+                    await device.stop_scanning()
+                except (core.BaseBumbleError, hci.HCI_Error):
+                    pass
+        self.scanning = True
+
+    def set_mode(self, mode: int) -> None:
+        self.mode = mode
+        if not self.ready:
+            self.on_state(self.state, self.mode)
+            return
+
+        async def apply() -> None:
+            try:
+                await self._start_scan()
+                self._set_state(S_RUNNING)
+            except Exception as error:  # pylint: disable=broad-except
+                logger.warning('scan mode change failed: %s', error)
+
+        self._mode_task = asyncio.ensure_future(apply())
+
+    async def _reset_controller(self, why: str) -> None:
+        '''
+        Recovery for a controller that is wedged in a state the host did not put it in
+        (for example still initiating after it was told to cancel): HCI Reset and
+        Bumble's init again, on the same transport. Every link is forgotten by the
+        controller, so they are reported gone first.
+        '''
+        device = self.device
+        if device is None:
+            raise HostError(E_NOT_CONNECTED, 'controller down')
+        self.counters['resets'] += 1
+        logger.warning('hci: resetting the controller (%s)', why)
+        connections, self.connections = self.connections, {}
+        self.subscribers.clear()
+        for address in connections:
+            self.on_disconnection(address, E_LOCAL_HOST)
+        self.scanning = False
+        await device.power_on()  # HCI Reset + init
+        # Device.power_on does not reset the host-side state of a live device.
+        device.scanning = False
+        device.host.connections.clear()
+
+    # Connections
+    async def connect(self, address: int, address_type: int, timeout: float) -> int:
+        '''Connect, exchange the MTU; returns the ATT MTU.'''
+        if not self.ready or self.device is None:
+            raise HostError(E_NOT_CONNECTED, 'controller down')
+        device = self.device
+        # Identity address types (2, 3) as the plain ones: no resolving list in use.
+        peer = hci.Address(
+            mac_str(address),
+            (
+                hci.Address.RANDOM_DEVICE_ADDRESS
+                if address_type & 1
+                else hci.Address.PUBLIC_DEVICE_ADDRESS
+            ),
+        )
+        # One initiation at a time; scanning is paused meanwhile (as ESPHome does).
+        async with self.connect_lock:
+            self._scan_pause += 1
+            try:
+                if self.scanning:
+                    try:
+                        await device.stop_scanning()
+                    except (core.BaseBumbleError, hci.HCI_Error) as error:
+                        logger.info('scan stop before connect: %s', error)
+                    self.scanning = False
+                try:
+                    connection = await self._initiate(device, peer, timeout)
+                except HostError as error:
+                    if error.code != E_COMMAND_DISALLOWED or self.device is not device:
+                        raise
+                    # The controller refuses to initiate: an earlier initiation it
+                    # did not end. Reset it and try once more.
+                    await self._reset_controller(
+                        'LE Create Connection refused (COMMAND_DISALLOWED)'
+                    )
+                    connection = await self._initiate(device, peer, timeout)
+            finally:
+                if self.device is device:
+                    # (a transport loss meanwhile reset the count with the session)
+                    self._scan_pause -= 1
+                if self.ready and not self._scan_pause:
+                    try:
+                        await self._start_scan()
+                    except Exception as error:  # pylint: disable=broad-except
+                        logger.warning('scan restart failed: %s', error)
+        self.connections[address] = connection
+        connection.on(
+            connection.EVENT_DISCONNECTION,
+            lambda reason, a=address, c=connection: self._on_connection_gone(
+                a, c, reason
+            ),
+        )
+        try:
+            await asyncio.wait_for(connection.gatt_client.request_mtu(self.mtu), 10)
+        except Exception as error:  # pylint: disable=broad-except
+            logger.info('%s: MTU exchange failed: %s', mac_str(address), error)
+        return int(connection.att_mtu)
+
+    async def _initiate(self, device: Device, peer: hci.Address, timeout: float):
+        '''
+        One LE connection attempt. Bumble ends the initiation itself on timeout and
+        when this task is cancelled (LE Create Connection Cancel, then the LE
+        Connection Complete that ends it).
+        '''
+        try:
+            return await device.connect(
+                peer, transport=core.PhysicalTransport.LE, timeout=timeout
+            )
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                self.counters['cancels'] += 1  # the caller gave up
+                raise
+            # Bumble aborts a pending connect this way when the transport is lost.
+            raise HostError(E_LOCAL_HOST, 'transport lost during the connect') from None
+        except core.TimeoutError as error:
+            self.counters['cancels'] += 1
+            raise HostError(E_CONNECTION_TIMEOUT, 'connect timed out') from error
+        except (core.BaseBumbleError, hci.HCI_Error) as error:
+            raise HostError(
+                _error_code(error) or E_FAILED_TO_ESTABLISH, str(error)
+            ) from None
+
+    def _on_connection_gone(self, address: int, connection, reason: int) -> None:
+        if self.connections.get(address) is connection:
+            del self.connections[address]
+            for key in [k for k in self.subscribers if k[0] == address]:
+                del self.subscribers[key]
+            # Bumble's flush (transport lost) reports reason 0, which is not an HCI
+            # disconnect reason: report "terminated by local host".
+            self.on_disconnection(address, int(reason) or E_LOCAL_HOST)
+
+    def _connection(self, address: int):
+        connection = self.connections.get(address)
+        if connection is None:
+            raise HostError(E_NOT_CONNECTED, 'not connected')
+        return connection
+
+    async def disconnect(self, address: int) -> None:
+        connection = self.connections.get(address)
+        if connection is None:
+            return
+        try:
+            await asyncio.wait_for(connection.disconnect(), 10)
+        except Exception as error:  # pylint: disable=broad-except
+            logger.info('%s: disconnect: %s', mac_str(address), error)
+            self._on_connection_gone(address, connection, E_LOCAL_HOST)
+
+    # GATT
+    async def services(self, address: int) -> list[GattService]:
+        client = self._connection(address).gatt_client
+        services = []
+        for service in await client.discover_services():
+            gatt_service = GattService(_uuid_string(service.uuid), service.handle)
+            for characteristic in await service.discover_characteristics():
+                gatt_characteristic = GattCharacteristic(
+                    _uuid_string(characteristic.uuid),
+                    characteristic.handle,
+                    int(characteristic.properties),
+                )
+                for descriptor in await characteristic.discover_descriptors():
+                    gatt_characteristic.descriptors.append(
+                        GattDescriptor(_uuid_string(descriptor.type), descriptor.handle)
+                    )
+                gatt_service.characteristics.append(gatt_characteristic)
+            services.append(gatt_service)
+        return services
+
+    async def read(self, address: int, handle: int) -> bytes:
+        client = self._connection(address).gatt_client
+        try:
+            return bytes(await client.read_value(handle))
+        except Exception as error:  # pylint: disable=broad-except
+            raise HostError(_error_code(error) or E_GATT_ERROR, str(error)) from None
+
+    async def write(self, address: int, handle: int, data: bytes, response: bool):
+        client = self._connection(address).gatt_client
+        try:
+            await client.write_value(handle, bytes(data), with_response=response)
+        except Exception as error:  # pylint: disable=broad-except
+            raise HostError(_error_code(error) or E_GATT_ERROR, str(error)) from None
+
+    def notify(
+        self,
+        address: int,
+        handle: int,
+        enable: bool,
+        callback: Callable[[bytes], None],
+    ) -> None:
+        '''
+        Forward notifications and indications of a value handle. The API client writes
+        the CCCD itself (REMOTE_CACHING), so this only adds a subscriber by handle.
+        '''
+        client = self._connection(address).gatt_client
+        key = (address, handle)
+        old = self.subscribers.pop(key, None)
+        if old:
+            client.notification_subscribers.get(handle, set()).discard(old)
+            client.indication_subscribers.get(handle, set()).discard(old)
+        if enable:
+
+            def subscriber(value: bytes) -> None:
+                callback(bytes(value))
+
+            client.notification_subscribers.setdefault(handle, set()).add(subscriber)
+            client.indication_subscribers.setdefault(handle, set()).add(subscriber)
+            self.subscribers[key] = subscriber
+
+
+# -----------------------------------------------------------------------------
+# The API side
+# -----------------------------------------------------------------------------
+@dataclasses.dataclass
+class Slot:
+    owner: ApiSession
+    connected: bool = False
+    mtu: int = 23
+    task: asyncio.Task | None = None
+
+
+class SourceFilter:
+    '''
+    Who may open the API, checked before the Noise handshake. `any`: no check. `own`:
+    loopback and this host's own addresses (Home Assistant in a rootless container on
+    the same machine arrives that way); re-read from `ip -4 -o addr` at most once a
+    minute. Otherwise a comma-separated list of addresses or CIDR prefixes (loopback
+    always passes). Not a firewall.
+    '''
+
+    def __init__(self, spec: str = 'any') -> None:
+        self.spec = spec
+        self._own: set[str] = set()
+        self._own_at = 0.0
+        self.networks = (
+            []
+            if spec in ('own', 'any')
+            else [
+                ipaddress.ip_network(item.strip(), strict=False)
+                for item in spec.split(',')
+                if item.strip()
+            ]
+        )
+
+    def own_addresses(self) -> set[str]:
+        if time.monotonic() - self._own_at > 60.0:
+            found = set()
+            try:
+                output = subprocess.run(
+                    ['ip', '-4', '-o', 'addr', 'show'],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                    check=False,
+                ).stdout
+                for line in output.splitlines():
+                    fields = line.split()
+                    if len(fields) > 3 and fields[2] == 'inet':
+                        found.add(fields[3].split('/')[0])
+            except (OSError, subprocess.SubprocessError):
+                pass
+            if found:
+                self._own = found
+            self._own_at = time.monotonic()
+        return self._own
+
+    def ok(self, address: str | None) -> bool:
+        if self.spec == 'any':
+            return True
+        if address is None:
+            return False
+        try:
+            ip = ipaddress.ip_address(address.split('%')[0])
+        except ValueError:
+            return False
+        if ip.is_loopback:
+            return True
+        if self.spec == 'own':
+            return str(ip) in self.own_addresses()
+        return any(ip in network for network in self.networks)
+
+
+class ProxyServer:
+    '''
+    The ESPHome API server and its glue to the BluetoothHost. Any number of API clients;
+    advertisements go to every raw subscriber, a BLE connection belongs to the client
+    that opened it.
+    '''
+
+    def __init__(
+        self,
+        host: BluetoothHost,
+        identity: DeviceIdentity,
+        psk: bytes | None = None,
+        connections: int = 3,
+        allow: str = 'any',
+        connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+    ) -> None:
+        if pb is None:
+            raise RuntimeError(
+                'the ESPHome proxy needs the esphome extra: pip install "bumble[esphome]"'
+            )
+        self.host = host
+        self.identity = identity
+        self.psk = psk
+        self.limit = connections
+        self.connect_timeout = connect_timeout
+        self.allow = SourceFilter(allow)
+        self.sessions: set[ApiSession] = set()
+        self.slots: dict[int, Slot] = {}
+        self.advertisement_queue: list = []
+        self._flush_task: asyncio.Task | None = None
+        self.on_ready_hooks: list[Callable[[bool], None]] = []
+        self.counters = dict(
+            advertisements=0,
+            advertisement_batches=0,
+            api_clients=0,
+            api_refused=0,
+            ble_connects=0,
+            ble_connect_failures=0,
+            ble_disconnects=0,
+            gatt_operations=0,
+            gatt_errors=0,
+            notifications=0,
+        )
+        host.on_advertisements = self._on_advertisements
+        host.on_state = self._on_state
+        host.on_disconnection = self._on_disconnection
+        host.on_ready = self._on_ready
+        self.server: asyncio.Server | None = None
+
+    @property
+    def bt_mac(self) -> str:
+        return (
+            self.identity.bt_mac
+            or (self.host.bd_addr and self.host.bd_addr.upper())
+            or self.host.address
+        )
+
+    # Server
+    async def start(self, bind: str = '0.0.0.0', port: int = DEFAULT_PORT):
+        loop = asyncio.get_running_loop()
+        self.server = await loop.create_server(lambda: ApiSession(self), bind, port)
+        self._flush_task = asyncio.ensure_future(self._flusher())
+        return self.server
+
+    def port(self) -> int:
+        assert self.server is not None
+        return self.server.sockets[0].getsockname()[1]
+
+    async def close(self) -> None:
+        if self._flush_task:
+            self._flush_task.cancel()
+        for session in list(self.sessions):
+            session.close()
+        if self.server:
+            self.server.close()
+            try:
+                await asyncio.wait_for(self.server.wait_closed(), 2)
+            except asyncio.TimeoutError:
+                pass
+
+    def status(self) -> dict[str, Any]:
+        return dict(
+            clients=len(self.sessions),
+            free=self.free(),
+            limit=self.limit,
+            slots={mac_str(a): s.connected for a, s in self.slots.items()},
+            counters=dict(self.counters),
+            host=self.host.status(),
+        )
+
+    # Device identity
+    def device_info(self):
+        identity = self.identity
+        return pb.DeviceInfoResponse(
+            uses_password=False,
+            name=identity.name,
+            friendly_name=identity.friendly_name or identity.name,
+            mac_address=identity.mac,
+            esphome_version=identity.esphome_version,
+            compilation_time=time.strftime('%b %d %Y, %H:%M:%S'),
+            model=identity.model,
+            manufacturer=identity.manufacturer,
+            project_name=identity.project_name,
+            project_version=identity.project_version,
+            legacy_bluetooth_proxy_version=5,
+            bluetooth_proxy_feature_flags=FEATURES,
+            bluetooth_mac_address=self.bt_mac,
+            api_encryption_supported=self.psk is not None,
+            suggested_area=identity.suggested_area,
+        )
+
+    # Connection slots
+    def free(self) -> int:
+        # Always the true count, controller up or down: bleak-esphome takes
+        # used = limit - free and checks it against `allocated`; a free count of 0
+        # with nothing allocated reads as inconsistent and stops its reconnects.
+        # Connects while the controller is down are refused in device_request.
+        return max(0, self.limit - len(self.slots))
+
+    def free_message(self):
+        return pb.BluetoothConnectionsFreeResponse(
+            free=self.free(), limit=self.limit, allocated=list(self.slots)
+        )
+
+    def broadcast_free(self) -> None:
+        message = self.free_message()
+        for session in self.sessions:
+            if session.subscribed_free:
+                session.send(message)
+
+    def scanner_message(self):
+        return pb.BluetoothScannerStateResponse(
+            state=self.host.state,
+            mode=self.host.mode,
+            configured_mode=self.host.configured_mode,
+        )
+
+    # Host events
+    def _on_advertisements(self, advertisements: list) -> None:
+        self.advertisement_queue.extend(advertisements)
+        self.counters['advertisements'] += len(advertisements)
+        if len(self.advertisement_queue) >= ADVERTISEMENT_BATCH:
+            self._send_advertisements()
+
+    def _send_advertisements(self) -> None:
+        queue, self.advertisement_queue = self.advertisement_queue, []
+        subscribers = [s for s in self.sessions if s.subscribed_raw]
+        if not subscribers or not queue:
+            return
+        for i in range(0, len(queue), ADVERTISEMENT_BATCH):
+            message = pb.BluetoothLERawAdvertisementsResponse(
+                advertisements=[
+                    pb.BluetoothLERawAdvertisement(
+                        address=address, address_type=address_type, rssi=rssi, data=data
+                    )
+                    for address, address_type, rssi, data in queue[
+                        i : i + ADVERTISEMENT_BATCH
+                    ]
+                ]
+            )
+            self.counters['advertisement_batches'] += 1
+            for session in subscribers:
+                session.send(message)
+
+    async def _flusher(self) -> None:
+        while True:
+            await asyncio.sleep(ADVERTISEMENT_FLUSH)
+            if self.advertisement_queue:
+                self._send_advertisements()
+
+    def _on_state(self, state: int, mode: int) -> None:
+        del state, mode
+        message = self.scanner_message()
+        for session in self.sessions:
+            if session.hello:
+                session.send(message)
+
+    def _on_ready(self, ready: bool) -> None:
+        logger.info('controller %s', 'ready' if ready else 'gone')
+        if not ready:  # every slot ends with the controller, connecting ones too
+            for address in list(self.slots):
+                self._on_disconnection(address, E_LOCAL_HOST)
+        for hook in self.on_ready_hooks:
+            hook(ready)
+        self.broadcast_free()
+
+    def _on_disconnection(self, address: int, reason: int) -> None:
+        slot = self.slots.pop(address, None)
+        if slot is None:
+            return
+        if slot.task and not slot.task.done():
+            slot.task.cancel()
+        self.counters['ble_disconnects'] += 1
+        logger.info('%s: disconnected (reason 0x%02x)', mac_str(address), reason)
+        slot.owner.send(
+            pb.BluetoothDeviceConnectionResponse(
+                address=address, connected=False, mtu=0, error=reason
+            )
+        )
+        self.broadcast_free()
+
+    # Requests
+    def device_request(self, session: ApiSession, message) -> None:
+        address = message.address
+        request = message.request_type
+        if request in (R_CONNECT_V3_WITH_CACHE, R_CONNECT_V3_WITHOUT_CACHE, R_CONNECT):
+            slot = self.slots.get(address)
+            if slot is not None:
+                if slot.connected:
+                    session.send(
+                        pb.BluetoothDeviceConnectionResponse(
+                            address=address, connected=True, mtu=slot.mtu
+                        )
+                    )
+                return
+            if not self.host.ready or self.free() <= 0:
+                session.send(
+                    pb.BluetoothDeviceConnectionResponse(
+                        address=address,
+                        connected=False,
+                        error=(
+                            E_CONNECTION_LIMIT if self.host.ready else E_NOT_CONNECTED
+                        ),
+                    )
+                )
+                return
+            slot = self.slots[address] = Slot(session)
+            address_type = message.address_type if message.has_address_type else 0
+            slot.task = asyncio.ensure_future(
+                self._connect(session, address, address_type, slot)
+            )
+            self.broadcast_free()
+        elif request == R_DISCONNECT:
+            asyncio.ensure_future(self._disconnect(session, address))
+        elif request == R_PAIR:
+            session.send(
+                pb.BluetoothDevicePairingResponse(
+                    address=address, paired=False, error=E_GATT_ERROR
+                )
+            )
+        elif request == R_UNPAIR:
+            session.send(
+                pb.BluetoothDeviceUnpairingResponse(
+                    address=address, success=False, error=E_GATT_ERROR
+                )
+            )
+        elif request == R_CLEAR_CACHE:  # nothing is cached here
+            session.send(
+                pb.BluetoothDeviceClearCacheResponse(
+                    address=address, success=True, error=0
+                )
+            )
+
+    async def _connect(
+        self, session: ApiSession, address: int, address_type: int, slot: Slot
+    ) -> None:
+        self.counters['ble_connects'] += 1
+        logger.info(
+            '%s: connecting (type %d) for %s',
+            mac_str(address),
+            address_type,
+            session.peer,
+        )
+        try:
+            mtu = await self.host.connect(
+                address, address_type, timeout=self.connect_timeout
+            )
+        except HostError as error:
+            self.counters['ble_connect_failures'] += 1
+            logger.info('%s: connect failed: %s', mac_str(address), error)
+            if self.slots.get(address) is slot:
+                del self.slots[address]
+                session.send(
+                    pb.BluetoothDeviceConnectionResponse(
+                        address=address, connected=False, error=error.code
+                    )
+                )
+                self.broadcast_free()
+            return
+        if self.slots.get(address) is not slot:
+            # given up meanwhile (disconnect request, client gone)
+            await self.host.disconnect(address)
+            return
+        slot.connected = True
+        slot.mtu = mtu
+        logger.info('%s: connected, mtu %d', mac_str(address), mtu)
+        session.send(
+            pb.BluetoothDeviceConnectionResponse(
+                address=address, connected=True, mtu=mtu, error=0
+            )
+        )
+
+    async def _disconnect(self, session: ApiSession, address: int) -> None:
+        slot = self.slots.get(address)
+        had_slot = slot is not None
+        if slot is not None and slot.task and not slot.task.done():
+            slot.task.cancel()  # a pending connect: Bumble ends the initiation
+            try:
+                await slot.task
+            except BaseException:  # pylint: disable=broad-except
+                pass
+        await self.host.disconnect(address)
+        slot = self.slots.pop(address, None)
+        if had_slot and slot is None:
+            return  # the disconnection event already answered, with the HCI reason
+        owner = slot.owner if slot else session
+        if owner in self.sessions or owner is session:
+            owner.send(
+                pb.BluetoothDeviceConnectionResponse(
+                    address=address, connected=False, mtu=0, error=0
+                )
+            )
+        if slot:
+            self.broadcast_free()
+
+    def drop_session(self, session: ApiSession) -> None:
+        self.sessions.discard(session)
+        mine = [a for a, s in self.slots.items() if s.owner is session]
+        for address in mine:
+            slot = self.slots.pop(address)
+            if slot.task and not slot.task.done():
+                slot.task.cancel()
+            asyncio.ensure_future(self.host.disconnect(address))
+        if mine:
+            self.broadcast_free()
+
+    def _connected(self, address: int) -> bool:
+        slot = self.slots.get(address)
+        return slot is not None and slot.connected
+
+    async def gatt(self, session: ApiSession, message) -> None:
+        '''One GATT request: its response, or a BluetoothGATTErrorResponse.'''
+        address = message.address
+        handle = getattr(message, 'handle', 0)
+        self.counters['gatt_operations'] += 1
+        try:
+            if not self._connected(address):
+                raise HostError(E_NOT_CONNECTED, 'not connected')
+            if isinstance(message, pb.BluetoothGATTGetServicesRequest):
+                for service in await self.host.services(address):
+                    session.send(
+                        pb.BluetoothGATTGetServicesResponse(
+                            address=address,
+                            services=[_service_message(service)],
+                        )
+                    )
+                session.send(pb.BluetoothGATTGetServicesDoneResponse(address=address))
+            elif isinstance(
+                message,
+                (pb.BluetoothGATTReadRequest, pb.BluetoothGATTReadDescriptorRequest),
+            ):
+                data = await self.host.read(address, handle)
+                session.send(
+                    pb.BluetoothGATTReadResponse(
+                        address=address, handle=handle, data=data
+                    )
+                )
+            elif isinstance(message, pb.BluetoothGATTWriteRequest):
+                await self.host.write(address, handle, message.data, message.response)
+                if message.response:
+                    session.send(
+                        pb.BluetoothGATTWriteResponse(address=address, handle=handle)
+                    )
+            elif isinstance(message, pb.BluetoothGATTWriteDescriptorRequest):
+                await self.host.write(address, handle, message.data, True)
+                session.send(
+                    pb.BluetoothGATTWriteResponse(address=address, handle=handle)
+                )
+            elif isinstance(message, pb.BluetoothGATTNotifyRequest):
+
+                def forward(data: bytes, address=address, handle=handle) -> None:
+                    self.counters['notifications'] += 1
+                    session.send(
+                        pb.BluetoothGATTNotifyDataResponse(
+                            address=address, handle=handle, data=data
+                        )
+                    )
+
+                self.host.notify(address, handle, message.enable, forward)
+                if message.enable:
+                    session.send(
+                        pb.BluetoothGATTNotifyResponse(address=address, handle=handle)
+                    )
+        except asyncio.CancelledError:
+            raise
+        except HostError as error:
+            self.counters['gatt_errors'] += 1
+            if error.code == E_NOT_CONNECTED and address not in self.slots:
+                session.send(
+                    pb.BluetoothDeviceConnectionResponse(
+                        address=address, connected=False, error=E_NOT_CONNECTED
+                    )
+                )
+            else:
+                session.send(
+                    pb.BluetoothGATTErrorResponse(
+                        address=address, handle=handle, error=error.code
+                    )
+                )
+        except Exception as error:  # pylint: disable=broad-except
+            self.counters['gatt_errors'] += 1
+            logger.warning(
+                '%s: GATT %s failed: %r',
+                mac_str(address),
+                type(message).__name__,
+                error,
+            )
+            session.send(
+                pb.BluetoothGATTErrorResponse(
+                    address=address, handle=handle, error=E_GATT_ERROR
+                )
+            )
+
+
+def _service_message(service: GattService):
+    return pb.BluetoothGATTService(
+        uuid=uuid_split(service.uuid),
+        handle=service.handle,
+        characteristics=[
+            pb.BluetoothGATTCharacteristic(
+                uuid=uuid_split(characteristic.uuid),
+                handle=characteristic.handle,
+                properties=characteristic.properties,
+                descriptors=[
+                    pb.BluetoothGATTDescriptor(
+                        uuid=uuid_split(descriptor.uuid), handle=descriptor.handle
+                    )
+                    for descriptor in characteristic.descriptors
+                ],
+            )
+            for characteristic in service.characteristics
+        ],
+    )
+
+
+class ApiSession(asyncio.Protocol):
+    '''One API client connection.'''
+
+    def __init__(self, proxy: ProxyServer) -> None:
+        self.proxy = proxy
+        self.codec: PlainCodec | NoiseCodec = (
+            NoiseCodec(proxy.psk, proxy.identity.name, proxy.identity.mac)
+            if proxy.psk
+            else PlainCodec()
+        )
+        self.transport: asyncio.Transport | None = None
+        self.peer = '?'
+        self.hello = False
+        self.subscribed_raw = False
+        self.subscribed_free = False
+        self.tasks: set[asyncio.Task] = set()
+
+    def connection_made(self, transport) -> None:
+        self.transport = transport
+        peername = transport.get_extra_info('peername')
+        self.peer = '%s:%s' % peername[:2] if peername else '?'
+        if not self.proxy.allow.ok(peername[0] if peername else None):
+            self.proxy.counters['api_refused'] += 1
+            logger.warning(
+                'api: client %s refused (not in --allow %s)',
+                self.peer,
+                self.proxy.allow.spec,
+            )
+            transport.close()
+            return
+        sock = transport.get_extra_info('socket')
+        if sock is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+        self.proxy.sessions.add(self)
+        self.proxy.counters['api_clients'] += 1
+        logger.info(
+            'api: client %s connected (%s)',
+            self.peer,
+            'noise' if self.codec.encrypted else 'plaintext',
+        )
+
+    def connection_lost(self, exc) -> None:
+        logger.info('api: client %s gone', self.peer)
+        for task in self.tasks:
+            task.cancel()
+        self.proxy.drop_session(self)
+
+    def close(self) -> None:
+        if self.transport:
+            self.transport.close()
+
+    def send(self, message) -> None:
+        if self.transport is None or self.transport.is_closing():
+            return
+        try:
+            self.transport.write(
+                self.codec.encode(_TYPE_OF[type(message)], message.SerializeToString())
+            )
+        except FrameError:
+            pass
+
+    def data_received(self, data: bytes) -> None:
+        assert self.transport is not None
+        try:
+            out, messages, close = self.codec.feed(data)
+        except FrameError as error:
+            logger.info('api: client %s: %s; closing', self.peer, error)
+            self.transport.close()
+            return
+        if out:
+            self.transport.write(out)
+        if close:
+            logger.info(
+                'api: client %s failed the handshake (wrong key or plaintext)',
+                self.peer,
+            )
+            self.transport.close()
+            return
+        for message_type, payload in messages:
+            cls = MESSAGE_TYPE_TO_PROTO.get(message_type)
+            if cls is None:
+                logger.debug('api: unknown message type %d', message_type)
+                continue
+            message = cls()
+            message.ParseFromString(payload)
+            try:
+                self.handle(message)
+            except Exception:  # pylint: disable=broad-except
+                logger.exception('api: handling %s', cls.__name__)
+
+    def _task(self, coroutine) -> None:
+        task = asyncio.ensure_future(coroutine)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    def handle(self, message) -> None:
+        proxy = self.proxy
+        if isinstance(message, pb.HelloRequest):
+            logger.info(
+                'api: hello from %r (api %d.%d)',
+                message.client_info[:64],
+                message.api_version_major,
+                message.api_version_minor,
+            )
+            self.hello = True
+            self.send(
+                pb.HelloResponse(
+                    api_version_major=API_MAJOR,
+                    api_version_minor=API_MINOR,
+                    server_info=f'{proxy.identity.project_name} (Bumble)',
+                    name=proxy.identity.name,
+                )
+            )
+        elif isinstance(message, pb.AuthenticationRequest):
+            self.send(pb.AuthenticationResponse(invalid_password=False))
+        elif isinstance(message, pb.PingRequest):
+            self.send(pb.PingResponse())
+        elif isinstance(message, pb.DisconnectRequest):
+            self.send(pb.DisconnectResponse())
+            self.close()
+        elif isinstance(message, pb.DeviceInfoRequest):
+            self.send(proxy.device_info())
+        elif isinstance(message, pb.DeviceCapabilitiesRequest):
+            self.send(
+                pb.DeviceCapabilitiesResponse(
+                    bluetooth_proxy=pb.BluetoothProxyCapabilities(
+                        feature_flags=FEATURES, mac_address=proxy.bt_mac
+                    )
+                )
+            )
+        elif isinstance(message, pb.ListEntitiesRequest):
+            self.send(pb.ListEntitiesDoneResponse())
+        elif isinstance(message, pb.SubscribeBluetoothLEAdvertisementsRequest):
+            if not message.flags & SUBSCRIBE_RAW:
+                logger.warning(
+                    'api: %s asked for parsed advertisements; only raw ones are sent',
+                    self.peer,
+                )
+            self.subscribed_raw = True
+            self.send(proxy.scanner_message())
+        elif isinstance(message, pb.UnsubscribeBluetoothLEAdvertisementsRequest):
+            self.subscribed_raw = False
+        elif isinstance(message, pb.SubscribeBluetoothConnectionsFreeRequest):
+            self.subscribed_free = True
+            self.send(proxy.free_message())
+        elif isinstance(message, pb.BluetoothScannerSetModeRequest):
+            logger.info(
+                'api: scanner mode -> %s',
+                'active' if message.mode == M_ACTIVE else 'passive',
+            )
+            proxy.host.set_mode(message.mode)
+        elif isinstance(message, pb.BluetoothDeviceRequest):
+            proxy.device_request(self, message)
+        elif isinstance(message, _GATT_REQUESTS):
+            self._task(proxy.gatt(self, message))
+        elif isinstance(message, pb.BluetoothSetConnectionParamsRequest):
+            self.send(
+                pb.BluetoothSetConnectionParamsResponse(
+                    address=message.address, error=E_GATT_ERROR
+                )
+            )
+        else:
+            logger.debug('api: ignoring %s', type(message).__name__)
+
+
+_TYPE_OF = {cls: t for t, cls in MESSAGE_TYPE_TO_PROTO.items()}
+_GATT_REQUESTS: tuple = (
+    (
+        pb.BluetoothGATTGetServicesRequest,
+        pb.BluetoothGATTReadRequest,
+        pb.BluetoothGATTReadDescriptorRequest,
+        pb.BluetoothGATTWriteRequest,
+        pb.BluetoothGATTWriteDescriptorRequest,
+        pb.BluetoothGATTNotifyRequest,
+    )
+    if pb is not None
+    else ()
+)
+
+
+# -----------------------------------------------------------------------------
+# mDNS
+# -----------------------------------------------------------------------------
+def lan_ip() -> str | None:
+    '''The address of the interface with the default route (nothing is sent).'''
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(('192.0.2.1', 9))
+        return sock.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def service_info(proxy: ProxyServer, port: int, ip: str):
+    '''The _esphomelib._tcp record, with the TXT keys ESPHome devices publish.'''
+    from zeroconf.asyncio import (
+        AsyncServiceInfo,
+    )  # pylint: disable=import-outside-toplevel
+
+    identity = proxy.identity
+    properties = {
+        'friendly_name': identity.friendly_name or identity.name,
+        'version': identity.esphome_version,
+        'mac': identity.mac.replace(':', '').lower(),
+        'platform': 'host',
+        'board': identity.mdns_board,
+        'network': identity.mdns_network,
+        'project_name': identity.project_name,
+        'project_version': identity.project_version,
+    }
+    if proxy.psk:
+        properties['api_encryption'] = NOISE_NAME.decode()
+    return AsyncServiceInfo(
+        '_esphomelib._tcp.local.',
+        f'{identity.name}._esphomelib._tcp.local.',
+        addresses=[socket.inet_aton(ip)],
+        port=port,
+        properties=properties,
+        server=f'{identity.name}.local.',
+    )
+
+
+class Announcement:
+    def __init__(self, zeroconf, info) -> None:
+        self.zeroconf = zeroconf
+        self.info = info
+
+    async def close(self) -> None:
+        try:
+            await self.zeroconf.async_unregister_service(self.info)
+        finally:
+            await self.zeroconf.async_close()
+
+
+async def announce(
+    proxy: ProxyServer, port: int, ip: str | None = None
+) -> Announcement | None:
+    # pylint: disable=import-outside-toplevel
+    from zeroconf import IPVersion
+    from zeroconf.asyncio import AsyncZeroconf
+
+    ip = ip or lan_ip()
+    if not ip:
+        logger.warning('mdns: no LAN address; not announcing')
+        return None
+    info = service_info(proxy, port, ip)
+    zeroconf = AsyncZeroconf(ip_version=IPVersion.V4Only, interfaces=[ip])
+    await zeroconf.async_register_service(info)
+    logger.info(
+        'mdns: %s._esphomelib._tcp.local at %s:%d', proxy.identity.name, ip, port
+    )
+    return Announcement(zeroconf, info)
+
+
+# -----------------------------------------------------------------------------
+# Running it
+# -----------------------------------------------------------------------------
+async def run(
+    proxy: ProxyServer,
+    bind: str = '0.0.0.0',
+    port: int = DEFAULT_PORT,
+    mdns: bool = True,
+    mdns_ip: str | None = None,
+    ready: Callable[[ProxyServer], None] | None = None,
+    stop: asyncio.Event | None = None,
+) -> None:
+    '''
+    Serve the API and run the host until `stop` is set (default: SIGTERM or SIGINT).
+    `ready(proxy)` is called once the API listens.
+    '''
+    await proxy.start(bind, port)
+    logger.info(
+        'api: listening on %s:%d as %s (%s)',
+        bind,
+        proxy.port(),
+        proxy.identity.name,
+        'noise' if proxy.psk else 'plaintext',
+    )
+    announcement = None
+    if mdns:
+        try:
+            announcement = await announce(proxy, proxy.port(), mdns_ip)
+        except Exception as error:  # pylint: disable=broad-except
+            logger.warning('mdns: %s', error)
+    runner = asyncio.ensure_future(proxy.host.run())
+    if ready:
+        ready(proxy)
+    try:
+        if stop is None:
+            stop = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            for signal_number in (signal.SIGTERM, signal.SIGINT):
+                loop.add_signal_handler(signal_number, stop.set)
+        await stop.wait()
+    finally:
+        proxy.host.stop()
+        runner.cancel()
+        try:
+            await runner
+        except BaseException:  # pylint: disable=broad-except
+            pass
+        if announcement:
+            await announcement.close()
+        await proxy.close()
+
+
+# -----------------------------------------------------------------------------
+# Main
+# -----------------------------------------------------------------------------
+@click.command(
+    epilog='''
+\b
+TRANSPORT is any Bumble transport spec, for example:
+  usb:0                          first USB Bluetooth dongle
+  serial:/dev/ttyACM0,1000000    an H4 UART controller
+  tcp-client:127.0.0.1:9000      H4 over TCP
+  unix:/run/user/1000/hci.sock   H4 over a Unix socket (waited for if absent)
+  hci-socket:0                   Linux HCI user channel
+'''
+)
+@click.argument('transport')
+@click.option('--bind', default='0.0.0.0', show_default=True, help='API address')
+@click.option('--port', type=int, default=DEFAULT_PORT, show_default=True)
+@click.option(
+    '--allow',
+    default='any',
+    show_default=True,
+    help='Who may connect: any, own (loopback and this host\'s addresses), '
+    'or a comma-separated list of addresses/CIDRs',
+)
+@click.option(
+    '--name',
+    default=lambda: 'bumble-' + socket.gethostname().split('.')[0].lower(),
+    help='ESPHome device name (unique among your ESPHome devices)',
+)
+@click.option('--friendly-name', help='Name shown in Home Assistant')
+@click.option(
+    '--state-dir',
+    default=default_state_dir,
+    help='Where the generated key, MAC and address are kept',
+)
+@click.option('--noise-key-file', help='Base64 PSK (0600, created if absent)')
+@click.option('--no-noise', is_flag=True, help='Plaintext API (not for a shared LAN)')
+@click.option('--mac', help='Device MAC Home Assistant keys its entry on')
+@click.option('--bt-mac', help='Scanner source address (default: the controller\'s)')
+@click.option('--address', help='Static random address used to scan and connect')
+@click.option('--connections', type=int, default=3, show_default=True)
+@click.option('--active', is_flag=True, help='Configured scan mode active')
+@click.option('--scan-interval', type=int, default=60, show_default=True, help='ms')
+@click.option('--scan-window', type=int, default=60, show_default=True, help='ms')
+@click.option('--area', default='', help='Suggested area for Home Assistant')
+@click.option('--esphome-version', default=ESPHOME_VERSION, show_default=True)
+@click.option('--no-mdns', is_flag=True, help='Do not announce over mDNS')
+@click.option('--mdns-ip', help='Announce on this address (default: default route)')
+def main(
+    transport,
+    bind,
+    port,
+    allow,
+    name,
+    friendly_name,
+    state_dir,
+    noise_key_file,
+    no_noise,
+    mac,
+    bt_mac,
+    address,
+    connections,
+    active,
+    scan_interval,
+    scan_window,
+    area,
+    esphome_version,
+    no_mdns,
+    mdns_ip,
+):
+    '''ESPHome Bluetooth proxy for Home Assistant on the controller at TRANSPORT.'''
+    if pb is None:
+        raise click.UsageError('needs the esphome extra: pip install "bumble[esphome]"')
+    bumble.logging.setup_basic_logging('INFO')
+    state = StateFile(os.path.join(state_dir, 'state.json'))
+    psk = None
+    if not no_noise:
+        psk = load_or_create_key(noise_key_file or os.path.join(state_dir, 'noise.key'))
+    else:
+        logger.warning('api: plaintext: anyone who can reach the port can use it')
+    host = BluetoothHost(
+        transport,
+        address=address or state.static_address(),
+        device_name=name,
+        configured_mode=M_ACTIVE if active else M_PASSIVE,
+        scan_interval=scan_interval,
+        scan_window=scan_window,
+    )
+    identity = DeviceIdentity(
+        name=name,
+        mac=mac or state.device_mac(),
+        bt_mac=bt_mac,
+        friendly_name=friendly_name,
+        suggested_area=area,
+        esphome_version=esphome_version,
+    )
+    proxy = ProxyServer(host, identity, psk=psk, connections=connections, allow=allow)
+    del psk
+    asyncio.run(run(proxy, bind=bind, port=port, mdns=not no_mdns, mdns_ip=mdns_ip))
+
+
+# -----------------------------------------------------------------------------
+if __name__ == '__main__':
+    main()  # pylint: disable=no-value-for-parameter

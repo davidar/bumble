@@ -46,9 +46,15 @@ auracast = [
     "lc3py >= 1.1.3; (platform_system=='Linux' and platform_machine=='x86_64') or (platform_system=='Darwin' and platform_machine=='arm64')",
     "sounddevice >= 0.5.1",
 ]
+esphome = [
+    "aioesphomeapi >= 46.30",
+    "noiseprotocol >= 0.3.1",
+    "zeroconf >= 0.154",
+]
 all = [
     "bumble[android]",
     "bumble[auracast]",
+    "bumble[esphome]",
 ]
 
 [dependency-groups]
@@ -89,6 +95,7 @@ bumble-ble-rpa-tool = "bumble.apps.ble_rpa_tool:main"
 bumble-console = "bumble.apps.console:main"
 bumble-controller-info = "bumble.apps.controller_info:main"
 bumble-controller-loopback = "bumble.apps.controller_loopback:main"
+bumble-esphome-proxy = "bumble.apps.esphome_proxy:main"
 bumble-gatt-dump = "bumble.apps.gatt_dump:main"
 bumble-hci-bridge = "bumble.apps.hci_bridge:main"
 bumble-l2cap-bridge = "bumble.apps.l2cap_bridge:main"

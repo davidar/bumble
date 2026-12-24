@@ -11,5 +11,6 @@ These include:
   * [Unbond](unbond.md) - Remove a previously established bond.
   * [HCI Bridge](hci_bridge.md) - An HCI transport bridge to connect two HCI transports and filter/snoop the HCI packets.
   * [Golden Gate Bridge](gg_bridge.md) - Bridge between GATT and UDP to use with the Golden Gate "stack tool".
+  * [ESPHome Proxy](esphome_proxy.md) - A Home Assistant Bluetooth proxy (ESPHome native API) on any Bumble transport.
   * [Show](show.md) - Parse a file with HCI packets and print the details of each packet in a human readable form.
   * [Speaker](speaker.md) - Virtual Bluetooth speaker, with a command line and browser-based UI.
