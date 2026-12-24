@@ -217,6 +217,75 @@ def test_btsnoop_rotation(tmp_path):
 
 
 # -----------------------------------------------------------------------------
+# Probe latency statistics
+# -----------------------------------------------------------------------------
+def test_probe_latency_percentiles_histogram_and_report():
+    p = E.ProbeLatency(report_interval=60)
+    assert p.report(0.0) is None  # nothing seen yet
+    for i in range(100):  # 1 .. 100 ms
+        p.add((i + 1) / 1000.0, 10.0)
+    p.add(1.2, 11.0)  # one slow answer, between 1 s and 1.5 s
+    p.miss(12.0)
+    period = p.period()
+    assert period['n'] == 101 and period['unanswered'] == 1
+    assert period['p50_ms'] == 51.0 and period['p90_ms'] == 91.0
+    assert period['p99_ms'] == 100.0 and period['max_ms'] == 1200.0
+    status = p.status()
+    assert status['answered'] == 101 and status['unanswered'] == 1
+    assert status['worst_ms'] == 1200.0
+    buckets = dict(zip(status['buckets_s'] + [None], status['histogram']))
+    assert buckets[0.01] == 10 and buckets[0.05] == 40 and buckets[0.1] == 50
+    assert buckets[1.5] == 1 and sum(status['histogram']) == 101
+    assert p.report(69.0) is None  # the period started at 10 s
+    line = p.report(70.0)
+    assert '101 answered, 1 unanswered' in line and 'max 1200.0 ms' in line
+    # a new period; the totals stay
+    assert p.period() == dict(
+        n=0, unanswered=0, p50_ms=None, p90_ms=None, p99_ms=None, max_ms=None
+    )
+    assert p.status()['answered'] == 101
+    assert p.report(200.0) is None  # an empty period is not reported...
+    p.add(0.002, 201.0)
+    assert p.report(202.0, force=True).startswith('hci: probe latency over 2 s: 1 ')
+
+
+def test_probe_latency_report_off():
+    p = E.ProbeLatency(report_interval=0)
+    p.add(0.01, 0.0)
+    assert p.report(1e9) is None
+    assert p.report(1e9, force=True) is not None
+
+
+def test_probe_options_reach_the_host(monkeypatch, tmp_path):
+    click_testing = pytest.importorskip('click.testing')
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def host(*args, **kwargs):
+        seen.update(kwargs)
+        raise Stop()
+
+    monkeypatch.setattr(E, 'BluetoothHost', host)
+    runner = click_testing.CliRunner()
+    base = ['usb:0', '--state-dir', str(tmp_path), '--no-noise', '--no-pairing']
+    runner.invoke(E.main, base)
+    assert seen['probe_timeout'] == E.DEFAULT_PROBE_TIMEOUT == 2.0
+    assert seen['probe_interval'] == E.DEFAULT_PROBE_INTERVAL
+    runner.invoke(
+        E.main,
+        base
+        + ['--probe-timeout', '4.5', '--probe-interval', '10']
+        + ['--probe-report-interval', '600'],
+    )
+    assert seen['probe_timeout'] == 4.5 and seen['probe_interval'] == 10.0
+    assert seen['probe_report_interval'] == 600.0
+    result = runner.invoke(E.main, base + ['--probe-timeout', '0'])
+    assert result.exit_code != 0 and 'probe-timeout' in result.output
+
+
+# -----------------------------------------------------------------------------
 # The host over UDP against a fake board
 # -----------------------------------------------------------------------------
 class FakeUdpBoard(asyncio.DatagramProtocol):
@@ -352,6 +421,9 @@ async def test_udp_session_probes_and_stays_up(udp):
     assert udp.host.sessions == 1
     assert udp.board.opcodes.count(READ_BD_ADDR) >= 3
     assert udp.host.watchdog.acl_credits  # learned from the init's buffer size read
+    latency = udp.host.status()['probe_latency']
+    assert latency['answered'] >= 3 and latency['unanswered'] == 0
+    assert 0 < latency['worst_ms'] < 300  # the probe timeout is 0.3 s
 
 
 async def test_silent_board_ends_the_session_then_it_comes_back(udp):
@@ -365,6 +437,7 @@ async def test_silent_board_ends_the_session_then_it_comes_back(udp):
     udp.board.silent = True
     await until(lambda: udp.host.counters['watchdog_ends'] == 1, 5, 'watchdog')
     assert 'probe' in udp.reasons[0]
+    assert udp.host.probe_latency.unanswered >= 1
     await until(
         lambda: not udp.host.ready and udp.host.state != A.S_RUNNING, 5, 'session down'
     )

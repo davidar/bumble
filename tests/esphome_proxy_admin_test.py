@@ -220,6 +220,8 @@ async def test_socket_is_private_and_status(adm):
     assert s['session_up'] is True and s['session'] == 1
     assert s['connections'] == [] and s['connecting'] is False
     assert s['watchdog']['probe_interval'] == 0.2
+    assert s['watchdog']['probe_timeout'] == adm.host.probe_timeout
+    assert 'p99_ms' in s['probe_latency']['period']
     assert 'command_outstanding' in s['watchdog'] and 'probes' in s['counters']
     assert s['admin']['clients'] == 1
 

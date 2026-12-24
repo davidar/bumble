@@ -31,7 +31,9 @@ scanning restarted; while it is away the scanner reads STOPPED and held connecti
 reported gone, but the API sessions stay up. A watchdog also ends the session (and
 so resets the controller) when a transport that never closes by itself, such as
 UDP, loses the controller: a command unanswered for 5 s, a Read BD_ADDR probe
-(every 5 s) unanswered for 2 s, every ACL credit in flight with no Number Of
+(every 5 s, --probe-interval) unanswered for 2 s (--probe-timeout; the probes'
+round-trip percentiles are logged hourly and reported in the admin status, to choose
+it from data), every ACL credit in flight with no Number Of
 Completed Packets for 5 s plus the longest supervision timeout, or a controller
 that rebooted (a NOP Command Complete or a Hardware Error event after the init).
 
@@ -61,6 +63,7 @@ import datetime
 import ipaddress
 import json
 import logging
+import math
 import os
 import signal
 import socket
@@ -656,6 +659,7 @@ _OP_LE_SET_HOST_CHANNEL_CLASSIFICATION = 0x2014
 
 DEFAULT_PROBE_INTERVAL = 5.0
 DEFAULT_PROBE_TIMEOUT = 2.0
+DEFAULT_PROBE_REPORT_INTERVAL = 3600.0  # a probe latency log line per hour
 DEFAULT_COMMAND_TIMEOUT = 5.0
 DEFAULT_ACL_STALL_TIMEOUT = 5.0
 DEFAULT_SNOOP_MAX_BYTES = 64 * 1024 * 1024
@@ -789,6 +793,120 @@ class HciWatchdog:
                     now - since,
                 )
         return None
+
+
+class ProbeLatency:
+    '''
+    Round-trip times of the watchdog probes, to choose probe_timeout from data: a
+    controller behind a busy relay can answer a Read BD_ADDR late without being gone.
+    Per report period (reset by report()): answered probes' times for percentiles and
+    the unanswered count; since start: a histogram over BUCKETS (upper bounds in
+    seconds, last bucket open), the worst time, the totals. No clock of its own:
+    `now` is passed in.
+    '''
+
+    BUCKETS = (0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0)
+    MAX_SAMPLES = 4096  # per period: an hour at one probe a second
+
+    def __init__(self, report_interval: float = DEFAULT_PROBE_REPORT_INTERVAL) -> None:
+        self.report_interval = report_interval
+        self.histogram = [0] * (len(self.BUCKETS) + 1)
+        self.answered = 0
+        self.unanswered = 0
+        self.worst: float | None = None
+        self.samples: list[float] = []
+        self.period_unanswered = 0
+        self.period_start: float | None = None
+
+    def add(self, seconds: float, now: float) -> None:
+        '''An answered probe that took `seconds`.'''
+        self._start(now)
+        self.answered += 1
+        self.worst = seconds if self.worst is None else max(self.worst, seconds)
+        index = 0
+        while index < len(self.BUCKETS) and seconds > self.BUCKETS[index]:
+            index += 1
+        self.histogram[index] += 1
+        if len(self.samples) < self.MAX_SAMPLES:
+            self.samples.append(seconds)
+
+    def miss(self, now: float) -> None:
+        '''A probe that was not answered within the probe timeout.'''
+        self._start(now)
+        self.unanswered += 1
+        self.period_unanswered += 1
+
+    def _start(self, now: float) -> None:
+        if self.period_start is None:
+            self.period_start = now
+
+    @staticmethod
+    def percentile(ordered: list[float], fraction: float) -> float | None:
+        '''Nearest-rank percentile of an ordered list (None when empty).'''
+        if not ordered:
+            return None
+        rank = max(1, math.ceil(fraction * len(ordered) - 1e-9))
+        return ordered[min(rank, len(ordered)) - 1]
+
+    def period(self) -> dict[str, Any]:
+        '''The current period: count, unanswered, p50/p90/p99/max in ms.'''
+        ordered = sorted(self.samples)
+
+        def ms(value: float | None) -> float | None:
+            return None if value is None else round(value * 1000.0, 1)
+
+        return dict(
+            n=len(ordered),
+            unanswered=self.period_unanswered,
+            p50_ms=ms(self.percentile(ordered, 0.50)),
+            p90_ms=ms(self.percentile(ordered, 0.90)),
+            p99_ms=ms(self.percentile(ordered, 0.99)),
+            max_ms=ms(ordered[-1] if ordered else None),
+        )
+
+    def status(self) -> dict[str, Any]:
+        '''Totals since start and the current period (the admin / status view).'''
+        return dict(
+            answered=self.answered,
+            unanswered=self.unanswered,
+            worst_ms=None if self.worst is None else round(self.worst * 1000.0, 1),
+            buckets_s=list(self.BUCKETS),
+            histogram=list(self.histogram),
+            period=self.period(),
+        )
+
+    def report(self, now: float, force: bool = False) -> str | None:
+        '''
+        A log line when the period is due (or forced) and not empty, and a new
+        period; None otherwise.
+        '''
+        if self.period_start is None:
+            return None
+        if not force and (
+            self.report_interval <= 0 or now - self.period_start < self.report_interval
+        ):
+            return None
+        period = self.period()
+        if period['n'] == 0 and period['unanswered'] == 0:
+            self.period_start = now  # an empty period is not reported
+            return None
+        line = (
+            'hci: probe latency over %.0f s: %d answered, %d unanswered, '
+            'p50 %s p90 %s p99 %s max %s ms'
+            % (
+                now - self.period_start,
+                period['n'],
+                period['unanswered'],
+                period['p50_ms'],
+                period['p90_ms'],
+                period['p99_ms'],
+                period['max_ms'],
+            )
+        )
+        self.samples = []
+        self.period_unanswered = 0
+        self.period_start = now
+        return line
 
 
 class _TappedTransport:
@@ -986,6 +1104,7 @@ class BluetoothHost:
         probe_timeout: float = DEFAULT_PROBE_TIMEOUT,
         command_timeout: float = DEFAULT_COMMAND_TIMEOUT,
         acl_stall_timeout: float = DEFAULT_ACL_STALL_TIMEOUT,
+        probe_report_interval: float = DEFAULT_PROBE_REPORT_INTERVAL,
         channel_map: bytes | None = None,
         snoop_file: str | None = None,
         snoop_max_bytes: int = DEFAULT_SNOOP_MAX_BYTES,
@@ -998,6 +1117,7 @@ class BluetoothHost:
         self.probe_timeout = probe_timeout
         self.channel_map = channel_map
         self.watchdog = HciWatchdog(command_timeout, acl_stall_timeout)
+        self.probe_latency = ProbeLatency(probe_report_interval)
         self.snoop = RotatingBtSnoop(snoop_file, snoop_max_bytes) if snoop_file else None
         self._session_end: asyncio.Future | None = None
         self.pairing = pairing
@@ -1100,6 +1220,7 @@ class BluetoothHost:
                 acl_in_flight=self.watchdog.acl_in_flight,
                 acl_credits=self.watchdog.acl_credits,
             ),
+            probe_latency=self.probe_latency.status(),
             snoop=dict(path=self.snoop.path, records=self.snoop.records)
             if self.snoop
             else None,
@@ -1194,6 +1315,7 @@ class BluetoothHost:
     async def _probe(self, device: Device) -> str | None:
         '''One probe: None when the controller answered (any status).'''
         self.counters['probes'] += 1
+        start = time.monotonic()
         try:
             # The outer bound also covers waiting for the command semaphore behind
             # a command that never completes (check() names that one).
@@ -1206,11 +1328,17 @@ class BluetoothHost:
             )
         except (TimeoutError, asyncio.TimeoutError):
             self.counters['probe_failures'] += 1
+            self.probe_latency.miss(time.monotonic())
             return self.watchdog.check(time.monotonic()) or (
                 'probe (Read BD_ADDR) unanswered for %.1f s' % self.probe_timeout
             )
         except hci.HCI_Error:
             pass  # answered: the controller is alive
+        now = time.monotonic()
+        self.probe_latency.add(now - start, now)
+        line = self.probe_latency.report(now)
+        if line:
+            logger.info(line)
         return None
 
     async def _supervise(self, device: Device) -> str:
@@ -1842,8 +1970,10 @@ class AdminServer:
                 acl_in_flight=host.watchdog.acl_in_flight,
                 acl_credits=host.watchdog.acl_credits,
                 probe_interval=host.probe_interval,
+                probe_timeout=host.probe_timeout,
                 last=host.last_watchdog,
             ),
+            probe_latency=host.probe_latency.status(),
             connections=host.links(),
             connecting=bool(host.connecting),
             last_error=host.last_error,
@@ -2956,6 +3086,20 @@ TRANSPORT is any Bumble transport spec, for example:
     help='Seconds between watchdog probes (Read BD_ADDR); 0 turns supervision off',
 )
 @click.option(
+    '--probe-timeout',
+    type=float,
+    default=DEFAULT_PROBE_TIMEOUT,
+    show_default=True,
+    help='Seconds a watchdog probe may go unanswered before the session is reset',
+)
+@click.option(
+    '--probe-report-interval',
+    type=float,
+    default=DEFAULT_PROBE_REPORT_INTERVAL,
+    show_default=True,
+    help='Seconds between probe latency log lines (percentiles); 0 turns them off',
+)
+@click.option(
     '--channel-map',
     help='10 hex digits: LE Set Host Channel Classification sent after every Reset',
 )
@@ -3000,6 +3144,8 @@ def main(
     udp_local_port,
     udp_remote_port,
     probe_interval,
+    probe_timeout,
+    probe_report_interval,
     channel_map,
     admin_socket,
     snoop_file,
@@ -3007,6 +3153,8 @@ def main(
     '''ESPHome Bluetooth proxy for Home Assistant on the controller at TRANSPORT.'''
     if pb is None:
         raise click.UsageError('needs the esphome extra: pip install "bumble[esphome]"')
+    if probe_timeout <= 0:
+        raise click.UsageError('--probe-timeout must be above 0')
     bumble.logging.setup_basic_logging('INFO')
     state = StateFile(os.path.join(state_dir, 'state.json'))
     psk = None
@@ -3032,6 +3180,8 @@ def main(
     host = BluetoothHost(
         transport,
         probe_interval=probe_interval,
+        probe_timeout=probe_timeout,
+        probe_report_interval=probe_report_interval,
         channel_map=bytes.fromhex(channel_map) if channel_map else None,
         snoop_file=snoop_file,
         address=address or state.static_address(),
