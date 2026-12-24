@@ -26,7 +26,7 @@ import pytest
 from bumble.core import PhysicalTransport, ProtocolError
 from bumble.device import Peer
 from bumble.gatt import Characteristic, Service
-from bumble.hci import Role
+from bumble.hci import HCI_Error, Role
 from bumble.pairing import PairingConfig, PairingDelegate
 from bumble.smp import (
     ErrorCode,
@@ -408,6 +408,86 @@ async def test_self_smp_waits_for_key_distribution():
         complete_packets(count, handle)
     await asyncio.wait_for(pairing, timeout=5.0)
     assert packet_queue.pending == 0
+
+
+# -----------------------------------------------------------------------------
+async def _reconnect(two_devices, central, peripheral):
+    """Connect devices[central] to devices[peripheral], return both connections."""
+    connected = asyncio.get_running_loop().create_future()
+    p_device = two_devices.devices[peripheral]
+    p_device.once(p_device.EVENT_CONNECTION, connected.set_result)
+    await p_device.start_advertising(advertising_interval_min=1.0)
+    c_connection = await two_devices.devices[central].connect(p_device.random_address)
+    p_connection = await connected
+    assert c_connection.role == Role.CENTRAL
+    assert p_connection.role == Role.PERIPHERAL
+    return c_connection, p_connection
+
+
+@pytest.mark.asyncio
+async def test_self_smp_legacy_bond_resumes_in_both_roles():
+    """
+    Legacy pairing, both sides distributing an LTK: each LTK carries its own EDIV and
+    Rand, and a reconnection is encrypted with the bond whichever device is the
+    peripheral (the peripheral answers the LTK request with the key it distributed).
+    """
+    two_devices = TwoDevices()
+    for device in two_devices.devices:
+        device.pairing_config_factory = lambda _: PairingConfig(
+            sc=False,
+            mitm=False,
+            bonding=True,
+            delegate=PairingDelegate(PairingDelegate.IoCapability.NO_OUTPUT_NO_INPUT),
+            identity_address_type=PairingConfig.AddressType.RANDOM,
+        )
+    await two_devices.setup_connection()
+    connection = two_devices.connections[0]
+    await connection.pair()
+    assert connection.is_encrypted and not connection.sc
+
+    keys = [
+        await device.keystore.get(str(other.random_address))
+        for device, other in (two_devices.devices, two_devices.devices[::-1])
+    ]
+    for k in keys:
+        assert k is not None and k.ltk is None
+        assert k.ltk_central is not None and k.ltk_peripheral is not None
+    # Each side's central key is the other side's peripheral key, EDIV and Rand
+    # included, and they are not the EDIV 0 / Rand 0 that ask for an STK
+    for mine, theirs in ((keys[0], keys[1]), (keys[1], keys[0])):
+        assert mine.ltk_central.value == theirs.ltk_peripheral.value
+        assert mine.ltk_central.ediv == theirs.ltk_peripheral.ediv
+        assert mine.ltk_central.rand == theirs.ltk_peripheral.rand
+    assert keys[0].ltk_central.value != keys[1].ltk_central.value
+    assert (keys[0].ltk_central.ediv, keys[0].ltk_central.rand) != (0, bytes(8))
+
+    await connection.disconnect()
+    await async_barrier()
+
+    # Same roles: the central resumes with the key the peripheral distributed
+    c_connection, p_connection = await _reconnect(two_devices, 0, 1)
+    await c_connection.encrypt()
+    assert c_connection.is_encrypted and p_connection.is_encrypted
+    await c_connection.disconnect()
+    await async_barrier()
+
+    # Roles reversed: the former peripheral is now the central
+    c_connection, p_connection = await _reconnect(two_devices, 1, 0)
+    await c_connection.encrypt()
+    assert c_connection.is_encrypted and p_connection.is_encrypted
+    await c_connection.disconnect()
+    await async_barrier()
+
+    # A wrong EDIV is refused by the peripheral
+    stored = keys[0].ltk_central
+    stored.ediv = (stored.ediv + 1) & 0xFFFF
+    await two_devices.devices[0].keystore.update(
+        str(two_devices.devices[1].random_address), keys[0]
+    )
+    c_connection, p_connection = await _reconnect(two_devices, 0, 1)
+    with pytest.raises(HCI_Error):
+        await c_connection.encrypt()
+    assert not p_connection.is_encrypted
 
 
 # -----------------------------------------------------------------------------
