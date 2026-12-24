@@ -24,8 +24,30 @@ What it does:
  * recovery for a controller left initiating (connect or scan start refused with
    COMMAND_DISALLOWED): HCI Reset and Bumble's init on the same transport, then one retry.
 
-Not supported: pairing (the PAIRING feature flag is not advertised), connection parameter
-requests, parsed (non-raw) advertisements.
+ * pairing as the central (the PAIRING feature flag; `--no-pairing` turns it off): legacy or
+   LE Secure Connections passkey entry, with each peer's passkey from a file, bonds kept in a
+   0600 JSON key store. Bonded peers are encrypted on connect; a read or write (descriptors
+   included) refused for insufficient authentication or encryption pairs, or encrypts with
+   the bond, and is retried once; Home Assistant's pair and unpair requests work. A peer
+   with a passkey on file must end authenticated (a Just Works result is refused and its
+   keys deleted). Passkeys and keys are never logged: Bumble's SMP and HCI loggers are kept
+   at INFO or above.
+
+Not supported: connection parameter requests, parsed (non-raw) advertisements, the
+peripheral role.
+
+!!! info "Passkeys"
+    `--passkey-file` (default `STATE_DIR/passkeys`) holds one peer per line, its address
+    and either the passkey or `@` and a file whose first line is the passkey:
+    ```
+    # address            passkey or @file
+    AA:BB:CC:DD:EE:FF    123456
+    F1:22:33:44:55:66    @~/.config/my-device-pin
+    ```
+    The file is set to 0600 if it is looser, an `@` file that others can read is refused,
+    and edits apply without a restart. A peer without an entry can still pair Just Works
+    when its IO capabilities allow nothing else. Bonds go to `--bond-file` (default
+    `STATE_DIR/bonds.json`).
 
 !!! info "Running the proxy"
     ```

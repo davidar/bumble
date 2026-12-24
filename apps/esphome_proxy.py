@@ -30,6 +30,13 @@ The transport is supervised: it is (re)opened with backoff, the HCI init re-run 
 scanning restarted; while it is away the scanner reads STOPPED and held connections are
 reported gone, but the API sessions stay up.
 
+Pairing (unless --no-pairing): legacy or LE Secure Connections passkey entry as the
+central, with each peer's passkey from a private file (lines "ADDRESS PASSKEY" or
+"ADDRESS @FILE"), bonds in a 0600 JSON key store. Bonded peers are encrypted on
+connect, a GATT request refused for insufficient authentication or encryption pairs
+(or encrypts) and is retried once, and Home Assistant's pair / unpair requests work.
+Passkeys and keys are never logged: Bumble's SMP and HCI loggers stay at INFO or above.
+
 Needs the `esphome` extra: pip install "bumble[esphome]".
 """
 
@@ -46,6 +53,7 @@ import logging
 import os
 import signal
 import socket
+import stat
 import subprocess
 import time
 from collections.abc import Callable
@@ -56,6 +64,8 @@ import click
 import bumble.logging
 from bumble import core, hci
 from bumble.device import Device
+from bumble.keys import JsonKeyStore, PairingKeys
+from bumble.pairing import PairingConfig, PairingDelegate
 from bumble.transport import open_transport
 
 try:
@@ -69,6 +79,7 @@ except ImportError:  # the `esphome` extra is not installed
 from bumble.apps.esphome_api import (  # noqa: E402
     API_MAJOR,
     API_MINOR,
+    E_AUTHENTICATION_FAILURE,
     E_COMMAND_DISALLOWED,
     E_CONNECTION_LIMIT,
     E_CONNECTION_TIMEOUT,
@@ -76,7 +87,9 @@ from bumble.apps.esphome_api import (  # noqa: E402
     E_GATT_ERROR,
     E_LOCAL_HOST,
     E_NOT_CONNECTED,
+    E_PIN_OR_KEY_MISSING,
     ESPHOME_VERSION,
+    F_PAIRING,
     FEATURES,
     M_ACTIVE,
     M_PASSIVE,
@@ -229,6 +242,371 @@ def _uuid_string(uuid: core.UUID) -> str:
     return f'{text[:8]}-{text[8:12]}-{text[12:16]}-{text[16:20]}-{text[20:]}'
 
 
+# -----------------------------------------------------------------------------
+# Pairing: per-peer passkeys and a private bond store
+# -----------------------------------------------------------------------------
+# Bumble logs the passkey, TK, STK and DH key (bumble.smp) and every HCI packet, the
+# LTK of LE Enable Encryption included (bumble.host, bumble.hci), at DEBUG. With
+# pairing enabled these loggers are never allowed below INFO, whatever the root level.
+SECRET_LOGGERS = (
+    'bumble.smp',
+    'bumble.host',
+    'bumble.hci',
+    'bumble.transport',
+    'bumble.keys',
+    'bumble.device',
+    'bumble.pairing',
+    'bumble.l2cap',
+    'bumble.gatt_client',
+    'bumble.att',
+)
+# ATT: insufficient authentication / encryption / encryption key size
+ATT_NEEDS_SECURITY = (0x05, 0x0F, 0x0C)
+# Below aioesphomeapi's 30 s BLE request timeout
+DEFAULT_PAIR_TIMEOUT = 25.0
+
+
+def clamp_secret_loggers() -> None:
+    for name in SECRET_LOGGERS:
+        secret_logger = logging.getLogger(name)
+        if secret_logger.getEffectiveLevel() < logging.INFO:
+            secret_logger.setLevel(logging.INFO)
+
+
+def private_file(path: str, what: str, fix: bool = True) -> bool:
+    '''
+    True when `path` is readable by its owner only. A looser mode is set to 0600
+    (fix=True) or the file is refused (fix=False).
+    '''
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    if not mode & 0o077:
+        return True
+    if fix:
+        os.chmod(path, 0o600)
+        logger.warning('%s: %s was readable by others; set to 0600', what, path)
+        return True
+    logger.error('%s: %s is readable by others (mode %03o): not used', what, path, mode)
+    return False
+
+
+class PasskeyBook:
+    '''
+    Passkeys for peers whose pairing needs one (typically a peripheral with a static
+    PIN), from a file only its owner may read:
+
+        # address            passkey, or @file whose first line is the passkey
+        AA:BB:CC:DD:EE:FF    123456
+        F1:22:33:44:55:66    @~/.config/some-device-pin
+
+    The file is re-read on every lookup (edits apply without a restart) and set to 0600
+    when looser; an @file that others can read is refused. Passkeys are never logged,
+    only whether one was found. A peer with no entry gets no passkey, so a
+    passkey-entry pairing with it fails (never a silent Just Works in its place).
+    '''
+
+    def __init__(self, path: str | None) -> None:
+        self.path = os.path.expanduser(path) if path else None
+
+    def _entries(self) -> dict[int, tuple[str, int]]:
+        if not self.path or not os.path.exists(self.path):
+            return {}
+        private_file(self.path, 'passkeys')
+        entries = {}
+        with open(self.path, encoding='utf-8') as file:
+            for number, line in enumerate(file, 1):
+                fields = line.split('#', 1)[0].split()
+                if not fields:
+                    continue
+                if len(fields) != 2:
+                    logger.error(
+                        'passkeys: %s line %d: expected "address passkey"',
+                        self.path,
+                        number,
+                    )
+                    continue
+                digits = fields[0].replace(':', '').replace('-', '')
+                try:
+                    if len(digits) != 12:
+                        raise ValueError(digits)
+                    address = mac_int(digits)
+                except ValueError:
+                    logger.error('passkeys: %s line %d: bad address', self.path, number)
+                    continue
+                entries[address] = (fields[1], number)
+        return entries
+
+    def lookup(self, address: int | str) -> int | None:
+        '''The passkey (0..999999) for `address` (int, or text as Bumble prints it).'''
+        key = mac_int(address.split('/')[0]) if isinstance(address, str) else address
+        entry = self._entries().get(key)
+        if entry is None:
+            return None
+        value, number = entry
+        if value.startswith('@'):
+            path = os.path.expanduser(value[1:])
+            try:
+                if not private_file(path, 'passkeys', fix=False):
+                    return None
+                with open(path, encoding='utf-8') as file:
+                    value = file.readline().strip()
+            except OSError as error:
+                logger.error(
+                    'passkeys: %s line %d: cannot read the passkey file: %s',
+                    self.path,
+                    number,
+                    error.strerror,
+                )
+                return None
+        if not (value.isdigit() and len(value) <= 6):
+            logger.error(
+                'passkeys: %s line %d: the passkey is not 1-6 digits', self.path, number
+            )
+            return None
+        return int(value)
+
+    def has(self, address: int | str) -> bool:
+        return self.lookup(address) is not None
+
+
+class PrivateJsonKeyStore(JsonKeyStore):
+    '''
+    Bumble's JSON key store with the file kept 0600 and its directory 0700. The base
+    class writes under the process umask, which usually leaves LTKs and IRKs readable
+    by everyone. Same file format, so a store can move between the two.
+    '''
+
+    def __init__(self, namespace: str | None, filename: str) -> None:
+        super().__init__(namespace, os.path.expanduser(filename))
+        if self.filename.exists():
+            private_file(str(self.filename), 'bonds')
+
+    async def save(self, db: dict[str, dict[str, dict[str, Any]]]) -> None:
+        self.directory_name.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temporary = self.filename.with_name(self.filename.name + '.tmp')
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as file:
+            json.dump(db, file, sort_keys=True, indent=4)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, self.filename)
+
+
+class _CentralDelegate(PairingDelegate):
+    '''Keyboard only: we type the peer's passkey, taken from the PasskeyBook.'''
+
+    def __init__(self, connection, book: PasskeyBook) -> None:
+        super().__init__(io_capability=PairingDelegate.IoCapability.KEYBOARD_INPUT_ONLY)
+        self.connection = connection
+        self.book = book
+
+    async def get_number(self) -> int | None:
+        address = str(self.connection.peer_address)
+        passkey = self.book.lookup(address)
+        if passkey is None:
+            logger.error(
+                'pair %s: the peer asks for a passkey and none is on file (%s): refused',
+                address,
+                self.book.path,
+            )
+            return None
+        logger.info('pair %s: passkey from file', address)
+        return passkey
+
+    async def compare_numbers(self, number: int, digits: int) -> bool:
+        del number, digits
+        return False  # keyboard only: numeric comparison is not ours to confirm
+
+
+class Pairing:
+    '''
+    Central-side SMP for the proxy's Device: keyboard-only IO capability (passkeys from
+    a PasskeyBook), MITM requested, Secure Connections offered (legacy is used when the
+    peer is legacy-only), bonding, keys in a PrivateJsonKeyStore. Our identity address
+    is the static random address we connect from.
+
+    Policy: a peer with a passkey on file must end authenticated: a Just Works result
+    is refused and its keys deleted. A peer without one may pair Just Works when its IO
+    capabilities allow nothing else; a passkey-entry pairing with it fails.
+    '''
+
+    def __init__(
+        self,
+        passkeys: PasskeyBook | str | None,
+        bond_file: str,
+        timeout: float = DEFAULT_PAIR_TIMEOUT,
+    ) -> None:
+        self.book = (
+            passkeys if isinstance(passkeys, PasskeyBook) else PasskeyBook(passkeys)
+        )
+        self.bond_file = os.path.expanduser(bond_file)
+        self.timeout = timeout
+        self.device: Device | None = None
+        self._inflight: dict[int, asyncio.Future] = {}
+        self.counters = dict(
+            pairs=0,
+            pair_failures=0,
+            encrypts=0,
+            encrypt_failures=0,
+            refused_unauthenticated=0,
+            unpairs=0,
+        )
+        clamp_secret_loggers()
+
+    def attach(self, device: Device, namespace: str) -> None:
+        '''Set up a (new) Device: key store, pairing configuration.'''
+        clamp_secret_loggers()
+        book = self.book
+        device.keystore = PrivateJsonKeyStore(namespace, self.bond_file)
+        device.pairing_config_factory = lambda connection: PairingConfig(
+            sc=True,
+            mitm=True,
+            bonding=True,
+            delegate=_CentralDelegate(connection, book),
+            identity_address_type=PairingConfig.AddressType.RANDOM,
+        )
+        self.device = device
+
+    async def keys(self, connection) -> PairingKeys | None:
+        if self.device is None or self.device.keystore is None:
+            return None
+        return await self.device.keystore.get(str(connection.peer_address))
+
+    @staticmethod
+    def authenticated(keys: PairingKeys | None) -> bool:
+        if keys is None:
+            return False
+        key = keys.ltk or keys.ltk_central or keys.ltk_peripheral
+        return bool(key and key.authenticated)
+
+    async def pair(self, connection) -> None:
+        '''
+        Pair (or confirm an existing authenticated, encrypted bond); raises HostError.
+        Callers arriving while a pairing on the same connection is in flight (an API
+        pair request during an ATT-triggered pairing, say) share its outcome.
+        '''
+        key = id(connection)
+        task = self._inflight.get(key)
+        if task is None or task.done():
+            task = self._inflight[key] = asyncio.ensure_future(self._pair(connection))
+
+            def forget(done: asyncio.Future, key=key) -> None:
+                if self._inflight.get(key) is done:
+                    del self._inflight[key]
+
+            task.add_done_callback(forget)
+        await asyncio.shield(task)
+
+    async def _pair(self, connection) -> None:
+        address = str(connection.peer_address)
+        want_mitm = self.book.has(address)
+        if connection.is_encrypted:
+            keys = await self.keys(connection)
+            if keys is not None and (self.authenticated(keys) or not want_mitm):
+                return
+        try:
+            await asyncio.wait_for(connection.pair(), self.timeout)
+        except asyncio.TimeoutError:
+            self.counters['pair_failures'] += 1
+            raise HostError(E_CONNECTION_TIMEOUT, 'pairing timed out') from None
+        except Exception as error:  # pylint: disable=broad-except
+            self.counters['pair_failures'] += 1
+            logger.warning('pair %s: failed: %s', address, error)
+            raise HostError(
+                E_AUTHENTICATION_FAILURE, f'pairing failed: {error}'
+            ) from None
+        keys = await self.keys(connection)
+        if want_mitm and not self.authenticated(keys):
+            self.counters['refused_unauthenticated'] += 1
+            assert self.device is not None and self.device.keystore is not None
+            await self.device.keystore.delete(address)
+            logger.error(
+                'pair %s: ended unauthenticated (Just Works) although a passkey is '
+                'on file: keys deleted',
+                address,
+            )
+            raise HostError(E_AUTHENTICATION_FAILURE, 'pairing not authenticated')
+        self.counters['pairs'] += 1
+        logger.info(
+            'pair %s: paired (%s, %s, bonded %s)',
+            address,
+            'LE Secure Connections' if connection.sc else 'legacy',
+            'authenticated' if self.authenticated(keys) else 'unauthenticated',
+            keys is not None,
+        )
+
+    async def unpair(self, address: str) -> bool:
+        '''Delete our bond with the peer; True when there was one.'''
+        if self.device is None or self.device.keystore is None:
+            return False
+        keystore = self.device.keystore
+        wanted = address.split('/')[0].upper()
+        had = False
+        for name, _ in await keystore.get_all():
+            if name.split('/')[0].upper() == wanted:
+                await keystore.delete(name)
+                had = True
+        if had:
+            self.counters['unpairs'] += 1
+            try:
+                await self.device.refresh_resolving_list()
+            except Exception as error:  # pylint: disable=broad-except
+                logger.info('unpair: resolving list: %s', error)
+        logger.info('unpair %s: %s', address, 'bond deleted' if had else 'no bond')
+        return had
+
+    async def on_connected(self, connection) -> None:
+        '''
+        A bonded peer: start encryption with the stored key. A peer that lost the bond
+        (PIN or key missing) is paired again when a passkey is on file; any other
+        failure is logged and the link stays up unencrypted.
+        '''
+        if await self.keys(connection) is None:
+            return
+        address = str(connection.peer_address)
+        try:
+            await asyncio.wait_for(connection.encrypt(), self.timeout)
+            self.counters['encrypts'] += 1
+            logger.info('encrypt %s: encrypted with the stored key', address)
+        except Exception as error:  # pylint: disable=broad-except
+            self.counters['encrypt_failures'] += 1
+            logger.warning('encrypt %s: failed with the stored key: %s', address, error)
+            if _error_code(error) == E_PIN_OR_KEY_MISSING and self.book.has(address):
+                logger.warning(
+                    'encrypt %s: the peer lost our bond; pairing again with the '
+                    'passkey on file',
+                    address,
+                )
+                await self.pair(connection)
+
+    async def secure_for_att(self, connection) -> bool:
+        '''
+        After an ATT "insufficient authentication / encryption": encrypt with a bond,
+        or pair when a passkey is on file. True when the request should be retried.
+        '''
+        address = str(connection.peer_address)
+        if not connection.is_encrypted and await self.keys(connection) is not None:
+            await self.on_connected(connection)
+            if connection.is_encrypted:
+                return True
+        if self.book.has(address):
+            await self.pair(connection)
+            return True
+        logger.info(
+            '%s: the peer wants a secure link and no passkey or bond is on file',
+            address,
+        )
+        return False
+
+    def status(self) -> dict[str, Any]:
+        return dict(
+            self.counters, bond_file=self.bond_file, passkey_file=self.book.path
+        )
+
+
 class BluetoothHost:
     '''
     A Bumble Device on a supervised HCI transport: waits for a Unix socket path to
@@ -236,6 +614,10 @@ class BluetoothHost:
     every connection is reported gone and the scanner stopped, and it retries with
     backoff (min_retry doubling up to max_retry, back to min_retry after a session that
     got through the init).
+
+    With a Pairing, bonded peers are encrypted on connect, and a GATT request refused
+    for insufficient authentication / encryption secures the link (stored key, or
+    pairing with the passkey on file) and is retried once.
 
     Callbacks: on_advertisements([(address, address_type, rssi, data)]),
     on_state(state, mode), on_disconnection(address, reason), on_ready(bool).
@@ -253,8 +635,10 @@ class BluetoothHost:
         mtu: int = 247,
         scan_interval: int = 60,
         scan_window: int = 60,
+        pairing: Pairing | None = None,
     ) -> None:
         self.transport = transport
+        self.pairing = pairing
         self.address = address
         self.device_name = device_name
         self.init_timeout = init_timeout
@@ -287,8 +671,12 @@ class BluetoothHost:
     resets = property(lambda self: self.counters['resets'])
     cancels = property(lambda self: self.counters['cancels'])
 
+    @property
+    def can_pair(self) -> bool:
+        return self.pairing is not None
+
     def status(self) -> dict[str, Any]:
-        return dict(
+        status = dict(
             transport=self.transport,
             ready=self.ready,
             state=self.state,
@@ -299,6 +687,9 @@ class BluetoothHost:
             last_error=self.last_error,
             **self.counters,
         )
+        if self.pairing is not None:
+            status['pairing'] = self.pairing.status()
+        return status
 
     def _set_state(self, state: int) -> None:
         self.state = state
@@ -353,6 +744,8 @@ class BluetoothHost:
                 transport.sink,
             )
             device.on(device.EVENT_ADVERTISEMENT, self._on_advertisement)
+            if self.pairing is not None:
+                self.pairing.attach(device, self.address)
             terminated = transport.source.terminated
             power_on = asyncio.ensure_future(device.power_on())
             done, _ = await asyncio.wait(
@@ -555,6 +948,12 @@ class BluetoothHost:
             await asyncio.wait_for(connection.gatt_client.request_mtu(self.mtu), 10)
         except Exception as error:  # pylint: disable=broad-except
             logger.info('%s: MTU exchange failed: %s', mac_str(address), error)
+        if self.pairing is not None:
+            # a bonded peer: encrypt with the stored key before the client's GATT
+            try:
+                await self.pairing.on_connected(connection)
+            except HostError as error:
+                logger.warning('%s: %s', mac_str(address), error)
         return int(connection.att_mtu)
 
     async def _initiate(self, device: Device, peer: hci.Address, timeout: float):
@@ -627,19 +1026,52 @@ class BluetoothHost:
             services.append(gatt_service)
         return services
 
-    async def read(self, address: int, handle: int) -> bytes:
-        client = self._connection(address).gatt_client
+    async def _secured(self, address: int, operation: Callable[[], Any]) -> Any:
+        '''
+        Run a GATT operation; on insufficient authentication / encryption, secure the
+        link (stored key, or pairing with the passkey on file) and retry once, as an
+        ESP32 proxy does.
+        '''
         try:
-            return bytes(await client.read_value(handle))
+            return await operation()
+        except HostError:
+            raise
+        except Exception as error:  # pylint: disable=broad-except
+            failure = HostError(_error_code(error) or E_GATT_ERROR, str(error))
+            if self.pairing is None or failure.code not in ATT_NEEDS_SECURITY:
+                raise failure from None
+        if not await self.pairing.secure_for_att(self._connection(address)):
+            raise failure
+        try:
+            return await operation()
+        except HostError:
+            raise
         except Exception as error:  # pylint: disable=broad-except
             raise HostError(_error_code(error) or E_GATT_ERROR, str(error)) from None
 
+    async def read(self, address: int, handle: int) -> bytes:
+        client = self._connection(address).gatt_client
+        return bytes(await self._secured(address, lambda: client.read_value(handle)))
+
     async def write(self, address: int, handle: int, data: bytes, response: bool):
         client = self._connection(address).gatt_client
-        try:
-            await client.write_value(handle, bytes(data), with_response=response)
-        except Exception as error:  # pylint: disable=broad-except
-            raise HostError(_error_code(error) or E_GATT_ERROR, str(error)) from None
+        await self._secured(
+            address,
+            lambda: client.write_value(handle, bytes(data), with_response=response),
+        )
+
+    async def pair(self, address: int) -> None:
+        if self.pairing is None:
+            raise HostError(E_GATT_ERROR, 'pairing not enabled')
+        await self.pairing.pair(self._connection(address))
+
+    async def unpair(self, address: int) -> bool:
+        '''Delete our bond with the peer, connected or not; True when there was one.'''
+        if self.pairing is None:
+            raise HostError(E_GATT_ERROR, 'pairing not enabled')
+        if self.device is None:
+            raise HostError(E_NOT_CONNECTED, 'controller down')
+        return await self.pairing.unpair(mac_str(address))
 
     def notify(
         self,
@@ -782,6 +1214,8 @@ class ProxyServer:
             gatt_operations=0,
             gatt_errors=0,
             notifications=0,
+            pair_requests=0,
+            unpair_requests=0,
         )
         host.on_advertisements = self._on_advertisements
         host.on_state = self._on_state
@@ -831,6 +1265,9 @@ class ProxyServer:
         )
 
     # Device identity
+    def features(self) -> int:
+        return FEATURES | (F_PAIRING if self.host.can_pair else 0)
+
     def device_info(self):
         identity = self.identity
         return pb.DeviceInfoResponse(
@@ -845,7 +1282,7 @@ class ProxyServer:
             project_name=identity.project_name,
             project_version=identity.project_version,
             legacy_bluetooth_proxy_version=5,
-            bluetooth_proxy_feature_flags=FEATURES,
+            bluetooth_proxy_feature_flags=self.features(),
             bluetooth_mac_address=self.bt_mac,
             api_encryption_supported=self.psk is not None,
             suggested_area=identity.suggested_area,
@@ -975,23 +1412,71 @@ class ProxyServer:
         elif request == R_DISCONNECT:
             asyncio.ensure_future(self._disconnect(session, address))
         elif request == R_PAIR:
-            session.send(
-                pb.BluetoothDevicePairingResponse(
-                    address=address, paired=False, error=E_GATT_ERROR
+            self.counters['pair_requests'] += 1
+            if not self.host.can_pair:
+                session.send(
+                    pb.BluetoothDevicePairingResponse(
+                        address=address, paired=False, error=E_GATT_ERROR
+                    )
                 )
-            )
+            elif not self._connected(address):
+                session.send(
+                    pb.BluetoothDevicePairingResponse(
+                        address=address, paired=False, error=E_NOT_CONNECTED
+                    )
+                )
+            else:
+                session._task(self._pair(session, address))
         elif request == R_UNPAIR:
-            session.send(
-                pb.BluetoothDeviceUnpairingResponse(
-                    address=address, success=False, error=E_GATT_ERROR
+            self.counters['unpair_requests'] += 1
+            if not self.host.can_pair:
+                session.send(
+                    pb.BluetoothDeviceUnpairingResponse(
+                        address=address, success=False, error=E_GATT_ERROR
+                    )
                 )
-            )
+            else:
+                session._task(self._unpair(session, address))
         elif request == R_CLEAR_CACHE:  # nothing is cached here
             session.send(
                 pb.BluetoothDeviceClearCacheResponse(
                     address=address, success=True, error=0
                 )
             )
+
+    async def _pair(self, session: ApiSession, address: int) -> None:
+        logger.info('%s: pair requested by %s', mac_str(address), session.peer)
+        try:
+            await self.host.pair(address)
+        except HostError as error:
+            logger.info('%s: pairing failed: %s', mac_str(address), error)
+            session.send(
+                pb.BluetoothDevicePairingResponse(
+                    address=address, paired=False, error=error.code
+                )
+            )
+            return
+        session.send(
+            pb.BluetoothDevicePairingResponse(address=address, paired=True, error=0)
+        )
+
+    async def _unpair(self, session: ApiSession, address: int) -> None:
+        '''
+        Our bond is deleted whether or not the peer is connected (as ESPHome does);
+        having no bond is still success.
+        '''
+        try:
+            await self.host.unpair(address)
+        except HostError as error:
+            session.send(
+                pb.BluetoothDeviceUnpairingResponse(
+                    address=address, success=False, error=error.code
+                )
+            )
+            return
+        session.send(
+            pb.BluetoothDeviceUnpairingResponse(address=address, success=True, error=0)
+        )
 
     async def _connect(
         self, session: ApiSession, address: int, address_type: int, slot: Slot
@@ -1304,7 +1789,7 @@ class ApiSession(asyncio.Protocol):
             self.send(
                 pb.DeviceCapabilitiesResponse(
                     bluetooth_proxy=pb.BluetoothProxyCapabilities(
-                        feature_flags=FEATURES, mac_address=proxy.bt_mac
+                        feature_flags=proxy.features(), mac_address=proxy.bt_mac
                     )
                 )
             )
@@ -1534,6 +2019,15 @@ TRANSPORT is any Bumble transport spec, for example:
 @click.option('--esphome-version', default=ESPHOME_VERSION, show_default=True)
 @click.option('--no-mdns', is_flag=True, help='Do not announce over mDNS')
 @click.option('--mdns-ip', help='Announce on this address (default: default route)')
+@click.option(
+    '--passkey-file',
+    help='Per-peer passkeys, 0600: lines "ADDRESS PASSKEY" or "ADDRESS @FILE" '
+    '(default: STATE_DIR/passkeys)',
+)
+@click.option(
+    '--bond-file', help='Bond store, kept 0600 (default: STATE_DIR/bonds.json)'
+)
+@click.option('--no-pairing', is_flag=True, help='Refuse pairing; no PAIRING feature')
 def main(
     transport,
     bind,
@@ -1555,6 +2049,9 @@ def main(
     esphome_version,
     no_mdns,
     mdns_ip,
+    passkey_file,
+    bond_file,
+    no_pairing,
 ):
     '''ESPHome Bluetooth proxy for Home Assistant on the controller at TRANSPORT.'''
     if pb is None:
@@ -1566,6 +2063,12 @@ def main(
         psk = load_or_create_key(noise_key_file or os.path.join(state_dir, 'noise.key'))
     else:
         logger.warning('api: plaintext: anyone who can reach the port can use it')
+    pairing = None
+    if not no_pairing:
+        pairing = Pairing(
+            passkey_file or os.path.join(state_dir, 'passkeys'),
+            bond_file or os.path.join(state_dir, 'bonds.json'),
+        )
     host = BluetoothHost(
         transport,
         address=address or state.static_address(),
@@ -1573,6 +2076,7 @@ def main(
         configured_mode=M_ACTIVE if active else M_PASSIVE,
         scan_interval=scan_interval,
         scan_window=scan_window,
+        pairing=pairing,
     )
     identity = DeviceIdentity(
         name=name,
