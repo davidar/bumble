@@ -115,6 +115,7 @@ DEVICE_DEFAULT_DATA_LENGTH                    = (27, 328, 27, 328)
 DEVICE_DEFAULT_SCAN_INTERVAL                  = 60  # ms
 DEVICE_DEFAULT_SCAN_WINDOW                    = 60  # ms
 DEVICE_DEFAULT_CONNECT_TIMEOUT                = None  # No timeout
+DEVICE_DEFAULT_CONNECT_CANCEL_TIMEOUT         = 5.0   # seconds
 DEVICE_DEFAULT_CONNECT_SCAN_INTERVAL          = 60  # ms
 DEVICE_DEFAULT_CONNECT_SCAN_WINDOW            = 60  # ms
 DEVICE_DEFAULT_CONNECTION_INTERVAL_MIN        = 15  # ms
@@ -141,6 +142,19 @@ DEVICE_DEFAULT_ISO_CIS_MAX_TRANSPORT_LATENCY  = 100
 
 # As specified in 7.8.56 LE Set Extended Advertising Enable command
 DEVICE_MAX_HIGH_DUTY_CYCLE_CONNECTABLE_DIRECTED_ADVERTISING_DURATION = 1.28
+
+
+# -----------------------------------------------------------------------------
+async def _run_to_completion(coroutine: Awaitable[Any]) -> None:
+    """Await a coroutine to its end even if the caller is cancelled meanwhile."""
+    task = asyncio.ensure_future(coroutine)
+    while True:
+        try:
+            await asyncio.shield(task)
+            return
+        except asyncio.CancelledError:
+            if task.done():
+                return
 
 
 # -----------------------------------------------------------------------------
@@ -2554,6 +2568,8 @@ class Device(utils.CompositeEventEmitter):
         self.scanning_is_passive = False
         self.discovering = False
         self.le_connecting = False
+        self.le_connecting_peer_address: hci.Address | None = None
+        self._le_pending_connection: asyncio.Future[Connection] | None = None
         self.disconnecting = False
         self.connections = {}  # Connections, by connection handle
         self.pending_connections = (
@@ -3904,10 +3920,17 @@ class Device(utils.CompositeEventEmitter):
         def on_connection_failure(error: core.ConnectionError):
             pending_connection.set_exception(error)
 
+        def on_flush():
+            if not pending_connection.done():
+                pending_connection.set_exception(
+                    asyncio.CancelledError(f'abort: {self.EVENT_FLUSH} event occurred.')
+                )
+
         # Create a future so that we can wait for the connection result
         pending_connection = asyncio.get_running_loop().create_future()
         self.on(self.EVENT_CONNECTION, on_connection)
         self.on(self.EVENT_CONNECTION_FAILURE, on_connection_failure)
+        self.on(self.EVENT_FLUSH, on_flush)
 
         try:
             # Tell the controller to connect
@@ -4019,32 +4042,106 @@ class Device(utils.CompositeEventEmitter):
 
             # Wait for the connection process to complete
             self.le_connecting = True
-
-            if timeout is None:
-                return await utils.cancel_on_event(
-                    self, Device.EVENT_FLUSH, pending_connection
-                )
+            self.le_connecting_peer_address = peer_address
+            self._le_pending_connection = pending_connection
 
             try:
-                return await asyncio.wait_for(
-                    asyncio.shield(pending_connection), timeout
-                )
-            except TimeoutError:
-                await self.send_sync_command(
-                    hci.HCI_LE_Create_Connection_Cancel_Command()
-                )
+                # asyncio.wait does not cancel the future when this coroutine is
+                # cancelled: the initiation has to be ended with the controller first
+                # (see below).
+                done, _ = await asyncio.wait({pending_connection}, timeout=timeout)
+                if done:
+                    return pending_connection.result()
 
+                # Timeout: cancel the initiation.
                 try:
-                    return await utils.cancel_on_event(
-                        self, Device.EVENT_FLUSH, pending_connection
-                    )
+                    connection = await self._cancel_le_initiation(pending_connection)
                 except core.ConnectionError as error:
                     raise core.TimeoutError() from error
+                if connection is None:
+                    raise core.TimeoutError()
+                # The connection completed while it was being cancelled.
+                return connection
+            except asyncio.CancelledError:
+                if not pending_connection.done():
+                    # The caller gave up while the controller is still initiating:
+                    # end the initiation (LE Create Connection Cancel, then wait for
+                    # the LE Connection Complete that reports it), even if this
+                    # coroutine is cancelled again meanwhile. A connection that won
+                    # the race is not wanted by anybody: disconnect it.
+                    await _run_to_completion(
+                        self._abandon_le_initiation(pending_connection)
+                    )
+                raise
         finally:
             self.remove_listener(self.EVENT_CONNECTION, on_connection)
             self.remove_listener(self.EVENT_CONNECTION_FAILURE, on_connection_failure)
+            self.remove_listener(self.EVENT_FLUSH, on_flush)
+            if pending_connection.done() and not pending_connection.cancelled():
+                pending_connection.exception()  # retrieved, whichever way we left
             self.le_connecting = False
+            self.le_connecting_peer_address = None
+            self._le_pending_connection = None
             self.connect_own_address_type = None
+
+    async def _cancel_le_initiation(
+        self, pending_connection: asyncio.Future[Connection]
+    ) -> Connection | None:
+        '''
+        End a pending LE initiation: send LE Create Connection Cancel and wait for the
+        LE Connection Complete event that ends the initiation (Vol 4, Part E, 7.8.13).
+
+        Returns the connection if the initiation completed with a connection before
+        the cancel took effect, None if it was cancelled (status
+        UNKNOWN_CONNECTION_IDENTIFIER). Raises core.ConnectionError if the
+        initiation failed for another reason, and core.TimeoutError if the
+        controller does not end the initiation within
+        DEVICE_DEFAULT_CONNECT_CANCEL_TIMEOUT.
+        '''
+        if not pending_connection.done():
+            try:
+                await self.send_sync_command(
+                    hci.HCI_LE_Create_Connection_Cancel_Command()
+                )
+            except hci.HCI_Error as error:
+                # COMMAND_DISALLOWED: no initiation is pending in the controller any
+                # more, so its completion event is already on its way.
+                if error.error_code != hci.HCI_ErrorCode.COMMAND_DISALLOWED_ERROR:
+                    raise
+        done, _ = await asyncio.wait(
+            {pending_connection}, timeout=DEVICE_DEFAULT_CONNECT_CANCEL_TIMEOUT
+        )
+        if not done:
+            logger.warning(
+                'LE initiation did not end after LE Create Connection Cancel'
+            )
+            raise core.TimeoutError(
+                'LE initiation did not end after LE Create Connection Cancel'
+            )
+        try:
+            return pending_connection.result()
+        except core.ConnectionError as error:
+            if (
+                error.error_code
+                == hci.HCI_ErrorCode.UNKNOWN_CONNECTION_IDENTIFIER_ERROR
+            ):
+                return None
+            raise
+
+    async def _abandon_le_initiation(
+        self, pending_connection: asyncio.Future[Connection]
+    ) -> None:
+        try:
+            connection = await self._cancel_le_initiation(pending_connection)
+        except (asyncio.CancelledError, core.BaseBumbleError, hci.HCI_Error) as error:
+            logger.warning(f'cancelling LE initiation: {error!r}')
+            return
+        if connection is not None:
+            logger.debug('connection completed while being cancelled: disconnecting')
+            try:
+                await connection.disconnect()
+            except (core.BaseBumbleError, hci.HCI_Error) as error:
+                logger.warning(f'disconnecting abandoned connection: {error!r}')
 
     async def connect_classic(
         self,
@@ -4359,30 +4456,64 @@ class Device(utils.CompositeEventEmitter):
         return self.disconnecting
 
     async def cancel_connection(self, peer_address=None):
+        '''
+        Cancel a pending connection.
+
+        With no peer address, or with the address of the peer of a pending LE
+        initiation (see `connect`), the LE initiation is cancelled: LE Create
+        Connection Cancel is sent and this waits until the controller has ended the
+        initiation. The pending `connect` call then raises a core.ConnectionError
+        (UNKNOWN_CONNECTION_IDENTIFIER), or returns the connection if it completed
+        before the cancel took effect.
+
+        Otherwise the BR/EDR connection to the peer is cancelled (Create Connection
+        Cancel).
+        '''
         # Low-energy: cancel ongoing connection
         if peer_address is None:
             if not self.is_le_connecting:
                 return
-            await self.send_sync_command(hci.HCI_LE_Create_Connection_Cancel_Command())
+            await self._cancel_pending_le_connection()
+            return
+
+        if isinstance(peer_address, str):
+            try:
+                peer_address = hci.Address(peer_address)
+            except InvalidArgumentError:
+                # If the address is not parsable, assume it is a name instead
+                logger.debug('looking for peer by name')
+                assert isinstance(peer_address, str)
+                peer_address = await self.find_peer_by_name(
+                    peer_address, PhysicalTransport.BR_EDR
+                )  # TODO: timeout
+
+        if (
+            self.is_le_connecting
+            and self.le_connecting_peer_address is not None
+            and peer_address.address_bytes
+            == self.le_connecting_peer_address.address_bytes
+        ):
+            await self._cancel_pending_le_connection()
+            return
 
         # BR/EDR: try to cancel to ongoing connection
         # NOTE: This API does not prevent from trying to cancel a connection which is
         # not currently being created
-        else:
-            if isinstance(peer_address, str):
-                try:
-                    peer_address = hci.Address(peer_address)
-                except InvalidArgumentError:
-                    # If the address is not parsable, assume it is a name instead
-                    logger.debug('looking for peer by name')
-                    assert isinstance(peer_address, str)
-                    peer_address = await self.find_peer_by_name(
-                        peer_address, PhysicalTransport.BR_EDR
-                    )  # TODO: timeout
+        await self.send_sync_command(
+            hci.HCI_Create_Connection_Cancel_Command(bd_addr=peer_address)
+        )
 
-            await self.send_sync_command(
-                hci.HCI_Create_Connection_Cancel_Command(bd_addr=peer_address)
-            )
+    async def _cancel_pending_le_connection(self) -> None:
+        pending_connection = self._le_pending_connection
+        if pending_connection is None:
+            # Initiation requested but not acknowledged yet: just ask the controller.
+            await self.send_sync_command(hci.HCI_LE_Create_Connection_Cancel_Command())
+            return
+        try:
+            await self._cancel_le_initiation(pending_connection)
+        except core.ConnectionError:
+            # The initiation failed for another reason: `connect` reports it.
+            pass
 
     async def disconnect(
         self, connection: Connection | ScoLink | CisLink, reason: int

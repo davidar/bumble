@@ -2310,6 +2310,8 @@ class Controller:
         See Bluetooth spec Vol 4, Part E - 7.3.2 Reset Command
         '''
         # TODO: cleanup what needs to be reset
+        # A pending LE initiation ends with the reset (no event is sent for it).
+        self.pending_le_connection = None
         return hci.HCI_StatusReturnParameters(hci.HCI_ErrorCode.SUCCESS)
 
     def on_hci_write_local_name_command(
@@ -3118,6 +3120,29 @@ class Controller:
         '''
         See Bluetooth spec Vol 4, Part E - 7.8.13 LE Create Connection Cancel Command
         '''
+        pending_le_connection = self.pending_le_connection
+        if pending_le_connection is None:
+            # No LE Create Connection (or LE Extended Create Connection) pending.
+            return hci.HCI_StatusReturnParameters(
+                hci.HCI_ErrorCode.COMMAND_DISALLOWED_ERROR
+            )
+
+        # The initiation ends; the Command Complete is followed by an LE Connection
+        # Complete event with status UNKNOWN_CONNECTION_IDENTIFIER.
+        self.pending_le_connection = None
+        peer_address = pending_le_connection.peer_address
+        event = hci.HCI_LE_Connection_Complete_Event(
+            status=hci.HCI_ErrorCode.UNKNOWN_CONNECTION_IDENTIFIER_ERROR,
+            connection_handle=0,
+            role=hci.Role.CENTRAL,
+            peer_address_type=peer_address.address_type,
+            peer_address=peer_address,
+            connection_interval=0,
+            peripheral_latency=0,
+            supervision_timeout=0,
+            central_clock_accuracy=0,
+        )
+        asyncio.get_running_loop().call_soon(self.send_hci_packet, event)
         return hci.HCI_StatusReturnParameters(hci.HCI_ErrorCode.SUCCESS)
 
     def on_hci_le_extended_create_connection_command(
