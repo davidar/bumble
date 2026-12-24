@@ -42,6 +42,11 @@ connect, a GATT request refused for insufficient authentication or encryption pa
 (or encrypts) and is retried once, and Home Assistant's pair / unpair requests work.
 Passkeys and keys are never logged: Bumble's SMP and HCI loggers stay at INFO or above.
 
+A local admin socket (AdminServer, --admin-socket, 0600, newline-delimited JSON)
+lets a program on the same host send HCI commands through the proxy's command slot
+(the proxy stays the controller's only host), read its status and follow its
+sessions and connections, after BlueZ's management socket.
+
 Needs the `esphome` extra: pip install "bumble[esphome]".
 """
 
@@ -60,6 +65,7 @@ import os
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import time
 from collections.abc import Callable
@@ -653,6 +659,8 @@ DEFAULT_PROBE_TIMEOUT = 2.0
 DEFAULT_COMMAND_TIMEOUT = 5.0
 DEFAULT_ACL_STALL_TIMEOUT = 5.0
 DEFAULT_SNOOP_MAX_BYTES = 64 * 1024 * 1024
+DEFAULT_ADMIN_TIMEOUT = 2.0  # an admin HCI command's answer
+DEFAULT_ADMIN_RATE = 10.0  # admin HCI commands per second
 
 
 class HciWatchdog:
@@ -1030,6 +1038,11 @@ class BluetoothHost:
         self.on_disconnection: Callable[[int, int], None] = lambda a, reason: None
         self.on_ready: Callable[[bool], None] = lambda ready: None
         self.on_watchdog: Callable[[str], None] = lambda reason: None
+        # Admin events (AdminServer): each listener gets a dict per session up/down,
+        # connection up/down and initiation start/end.
+        self.listeners: list[Callable[[dict[str, Any]], None]] = []
+        self.connecting = False
+        self._end_reason: str | None = None
 
     # Kept as attributes for callers that read them directly
     sessions = property(lambda self: self.counters['sessions'])
@@ -1039,6 +1052,36 @@ class BluetoothHost:
     @property
     def can_pair(self) -> bool:
         return self.pairing is not None
+
+    def _emit(self, event: dict[str, Any]) -> None:
+        event.setdefault('t', round(time.time(), 3))
+        for listener in list(self.listeners):
+            try:
+                listener(event)
+            except Exception:  # pylint: disable=broad-except
+                logger.exception('admin listener')
+
+    @staticmethod
+    def link_info(address: int, connection) -> dict[str, Any]:
+        '''A live link as the admin socket reports it.'''
+        peer = getattr(connection, 'peer_address', None)
+        role = getattr(connection, 'role', None)
+        return dict(
+            handle=getattr(connection, 'handle', None),
+            role=(
+                'central'
+                if role == hci.Role.CENTRAL
+                else 'peripheral' if role == hci.Role.PERIPHERAL else None
+            ),
+            peer_type=int(peer.address_type) if peer is not None else None,
+            peer=mac_str(address),
+        )
+
+    def links(self) -> list[dict[str, Any]]:
+        return [self.link_info(a, c) for a, c in list(self.connections.items())]
+
+    def _link_down(self, address: int, connection, reason: int) -> None:
+        self._emit(dict(self.link_info(address, connection), event='conn_down', reason=reason))
 
     def status(self) -> dict[str, Any]:
         status = dict(
@@ -1112,6 +1155,7 @@ class BluetoothHost:
             except Exception as error:  # pylint: disable=broad-except
                 self.counters['failures'] += 1
                 self.last_error = f'{type(error).__name__}: {error}'
+                self._end_reason = 'session failed: ' + self.last_error
                 logger.warning('hci: session failed: %s', self.last_error)
             finally:
                 self._lost()
@@ -1196,6 +1240,47 @@ class BluetoothHost:
             self.counters['chanmap_errors'] += 1
             logger.warning('hci: host channel classification refused: %s', error)
 
+    async def admin_command(
+        self, opcode: int, params: bytes, timeout: float = DEFAULT_ADMIN_TIMEOUT
+    ) -> dict[str, Any]:
+        '''
+        One HCI command for the admin socket, through Bumble's own command slot (it
+        waits behind the proxy's command in flight: NimBLE takes one at a time). Returns
+        {"kind": "complete", "return": hex} (the Command Complete's return parameters,
+        status byte first) or {"kind": "status", "status": n} (a Command Status).
+        Raises AdminRefused while the session is down. Unanswered within `timeout`
+        after it went out: the session ends as for an unanswered probe (the controller
+        may still hold its one command buffer, and Bumble has already freed the slot),
+        and AdminRefused says so.
+        '''
+        device = self.device
+        if not self.ready or device is None:
+            raise AdminRefused(
+                'HCI session down (%s)'
+                % (self.last_watchdog or self.last_error or 'controller not up yet')
+            )
+        command = hci.HCI_Command(bytes(params), op_code=opcode)
+        try:
+            response = await asyncio.wait_for(
+                device.host.send_command(command, response_timeout=timeout),
+                timeout + self.watchdog.command_timeout,
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            reason = 'admin command 0x%04x unanswered for %.1f s' % (opcode, timeout)
+            if self.device is device:
+                self._end_session(reason)
+            raise AdminRefused(reason + '; session restarted') from None
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # pylint: disable=broad-except
+            raise AdminRefused(
+                'command failed (%s: %s)' % (type(error).__name__, error)
+            ) from None
+        raw = bytes(response.parameters)
+        if isinstance(response, hci.HCI_Command_Status_Event):
+            return dict(kind='status', status=raw[0])
+        return {'kind': 'complete', 'return': raw[3:].hex()}
+
     async def _session(self) -> bool:
         self._set_state(S_STARTING)
         self.watchdog.reset()
@@ -1249,6 +1334,7 @@ class BluetoothHost:
             )
             self.watchdog.arm()
             self.on_ready(True)
+            self._emit(dict(event='session_up', session=self.sessions, bd_addr=self.bd_addr))
             await self._start_scan()
             self._set_state(S_RUNNING)
             waits = {terminated, self._session_end}
@@ -1262,6 +1348,7 @@ class BluetoothHost:
             elif supervisor is not None and supervisor in done:
                 reason = supervisor.result()
             if reason:
+                self._end_reason = 'watchdog: ' + reason
                 self.counters['watchdog_ends'] += 1
                 self.last_watchdog = reason
                 logger.warning('hci: watchdog: %s; new session (HCI Reset)', reason)
@@ -1278,6 +1365,7 @@ class BluetoothHost:
             except Exception as error:  # pylint: disable=broad-except
                 logger.info('hci: transport ended: %s', error)
             logger.warning('hci: transport %s lost', self.transport)
+            self._end_reason = 'transport lost'
             return True
         finally:
             self._session_end = None
@@ -1300,10 +1388,14 @@ class BluetoothHost:
         self._scan_pause = 0
         connections, self.connections = self.connections, {}
         self.subscribers.clear()
-        for address in connections:
+        self.connecting = False
+        for address, connection in connections.items():
             self.on_disconnection(address, E_LOCAL_HOST)
+            self._link_down(address, connection, E_LOCAL_HOST)
         if was_ready:
             self.on_ready(False)
+            self._emit(dict(event='session_down', reason=self._end_reason or 'stopped'))
+        self._end_reason = None
         self._set_state(S_STOPPED)
 
     def _on_advertisement(self, advertisement) -> None:
@@ -1386,8 +1478,9 @@ class BluetoothHost:
         logger.warning('hci: resetting the controller (%s)', why)
         connections, self.connections = self.connections, {}
         self.subscribers.clear()
-        for address in connections:
+        for address, connection in connections.items():
             self.on_disconnection(address, E_LOCAL_HOST)
+            self._link_down(address, connection, E_LOCAL_HOST)
         self.scanning = False
         await device.power_on()  # HCI Reset + init
         await self._set_channel_map(device)
@@ -1420,6 +1513,8 @@ class BluetoothHost:
                     except (core.BaseBumbleError, hci.HCI_Error) as error:
                         logger.info('scan stop before connect: %s', error)
                     self.scanning = False
+                self.connecting = True
+                self._emit(dict(event='connecting', on=True, peer=mac_str(address)))
                 try:
                     connection = await self._initiate(device, peer, timeout)
                 except HostError as error:
@@ -1432,6 +1527,9 @@ class BluetoothHost:
                     )
                     connection = await self._initiate(device, peer, timeout)
             finally:
+                if self.connecting:
+                    self.connecting = False
+                    self._emit(dict(event='connecting', on=False, peer=mac_str(address)))
                 if self.device is device:
                     # (a transport loss meanwhile reset the count with the session)
                     self._scan_pause -= 1
@@ -1441,6 +1539,7 @@ class BluetoothHost:
                     except Exception as error:  # pylint: disable=broad-except
                         logger.warning('scan restart failed: %s', error)
         self.connections[address] = connection
+        self._emit(dict(self.link_info(address, connection), event='conn_up'))
         connection.on(
             connection.EVENT_DISCONNECTION,
             lambda reason, a=address, c=connection: self._on_connection_gone(
@@ -1492,6 +1591,7 @@ class BluetoothHost:
             # Bumble's flush (transport lost) reports reason 0, which is not an HCI
             # disconnect reason: report "terminated by local host".
             self.on_disconnection(address, int(reason) or E_LOCAL_HOST)
+            self._link_down(address, connection, int(reason) or E_LOCAL_HOST)
 
     def _connection(self, address: int):
         connection = self.connections.get(address)
@@ -1604,6 +1704,300 @@ class BluetoothHost:
 
 
 # -----------------------------------------------------------------------------
+# The admin socket
+# -----------------------------------------------------------------------------
+class AdminRefused(Exception):
+    '''An admin request refused, with the reason for the client.'''
+
+
+def default_admin_socket() -> str:
+    run_dir = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+    return os.path.join(run_dir, 'bumble-esphome-proxy', 'admin.sock')
+
+
+def short_address(address: str | None) -> str:
+    '''The last two octets, for logs.'''
+    return '..:' + address[-5:] if address else '-'
+
+
+class AdminServer:
+    '''
+    A local admin endpoint beside the API, for a daemon that needs the controller
+    while the proxy is its only HCI host (NimBLE grants one command at a time, so a
+    second host on the transport would break it). The model is BlueZ's management
+    socket: one owner of the controller, other programs ask it.
+
+    Unix stream socket, 0600, same uid only. Newline-delimited JSON, one object per
+    line; requests carry an "id" that the reply echoes:
+      {"op": "hci_cmd", "opcode": 65521, "params": "<hex>"}
+          -> {"ok": true, "kind": "complete", "return": "<hex>"} (status byte first)
+             or {"ok": true, "kind": "status", "status": n}
+      {"op": "status"} -> {"ok": true, "status": {...}}
+      {"op": "events"} -> {"ok": true, "status": {...}}, then on this connection
+          {"event": "session_up" | "session_down" | "conn_up" | "conn_down" |
+           "connecting", ...} lines until it closes
+    Failures: {"ok": false, "error": "<reason>"}: session down, unanswered in
+    `timeout` (the session then restarts), rate limit (`rate` commands/s), an
+    opcode outside the allowed set (vendor OGF 0x3F, informational and status
+    parameters OGF 0x04 / 0x05, LE Set Host Channel Classification), bad JSON.
+    '''
+
+    ALLOWED_OGF = (0x04, 0x05, 0x3F)
+    ALLOWED_OPCODES = (_OP_LE_SET_HOST_CHANNEL_CLASSIFICATION,)
+    MAX_LINE = 64 * 1024
+    MAX_BUFFER = 1 << 20
+
+    def __init__(
+        self,
+        host: BluetoothHost,
+        path: str,
+        rate: float = DEFAULT_ADMIN_RATE,
+        timeout: float = DEFAULT_ADMIN_TIMEOUT,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.host = host
+        self.path = path
+        self.rate = rate
+        self.timeout = timeout
+        self.clock = clock
+        self.tokens = rate
+        self.t_tokens = clock()
+        self.server: asyncio.AbstractServer | None = None
+        self.clients: set[asyncio.StreamWriter] = set()
+        self.subscribers: set[asyncio.StreamWriter] = set()
+        self.tasks: set[asyncio.Task] = set()
+        self.counters = dict(
+            clients=0,
+            refused_peers=0,
+            requests=0,
+            hci_cmds=0,
+            hci_ok=0,
+            refused=0,
+            timeouts=0,
+            rate_limited=0,
+            bad_requests=0,
+            events_sent=0,
+            slow_clients=0,
+        )
+
+    async def start(self) -> None:
+        directory = os.path.dirname(self.path)
+        if directory:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+        if os.path.lexists(self.path):
+            if not stat.S_ISSOCK(os.lstat(self.path).st_mode):
+                raise RuntimeError(f'admin: {self.path} exists and is not a socket')
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.connect(self.path)
+            except OSError:
+                os.unlink(self.path)  # stale: nobody listens
+            else:
+                raise RuntimeError(f'admin: {self.path} is in use by another process')
+            finally:
+                probe.close()
+        mask = os.umask(0o177)
+        try:
+            self.server = await asyncio.start_unix_server(
+                self._client, self.path, limit=self.MAX_LINE
+            )
+        finally:
+            os.umask(mask)
+        os.chmod(self.path, 0o600)
+        self.host.listeners.append(self._on_event)
+        logger.info('admin: listening on %s', self.path)
+
+    async def close(self) -> None:
+        if self._on_event in self.host.listeners:
+            self.host.listeners.remove(self._on_event)
+        if self.server is not None:
+            self.server.close()
+        for writer in list(self.clients):
+            writer.close()
+        for task in list(self.tasks):
+            task.cancel()
+        if self.server is not None:
+            try:
+                await asyncio.wait_for(self.server.wait_closed(), 1.0)
+            except (TimeoutError, asyncio.TimeoutError):
+                pass
+            self.server = None
+        try:
+            if stat.S_ISSOCK(os.lstat(self.path).st_mode):
+                os.unlink(self.path)
+        except OSError:
+            pass
+
+    def status(self) -> dict[str, Any]:
+        host = self.host
+        return dict(
+            session_up=bool(host.ready),
+            session=host.sessions,
+            state=host.state,
+            bd_addr=host.bd_addr,
+            transport=host.transport,
+            watchdog=dict(
+                host.watchdog.counters,
+                command_outstanding=host.watchdog.command_outstanding,
+                acl_in_flight=host.watchdog.acl_in_flight,
+                acl_credits=host.watchdog.acl_credits,
+                probe_interval=host.probe_interval,
+                last=host.last_watchdog,
+            ),
+            connections=host.links(),
+            connecting=bool(host.connecting),
+            last_error=host.last_error,
+            counters=dict(host.counters),
+            admin=dict(self.counters, subscribers=len(self.subscribers)),
+        )
+
+    # The connection
+    async def _client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        sock = writer.get_extra_info('socket')
+        try:
+            creds = sock.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')
+            )
+            pid, uid, _ = struct.unpack('3i', creds)
+        except (OSError, AttributeError):
+            pid, uid = None, os.getuid()
+        if uid != os.getuid():
+            self.counters['refused_peers'] += 1
+            logger.warning('admin: refused a client with uid %d', uid)
+            writer.close()
+            return
+        self.counters['clients'] += 1
+        self.clients.add(writer)
+        logger.debug('admin: client pid %s', pid)
+        try:
+            while True:
+                try:
+                    line = await reader.readline()
+                except (ValueError, asyncio.LimitOverrunError):
+                    self._send(writer, dict(ok=False, error='line too long'))
+                    break
+                if not line:
+                    break
+                if not line.strip():
+                    continue
+                self._request(writer, line)
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            self.clients.discard(writer)
+            self.subscribers.discard(writer)
+            writer.close()
+            logger.debug('admin: client pid %s gone', pid)
+
+    def _send(self, writer: asyncio.StreamWriter, message: dict[str, Any]) -> None:
+        if writer.is_closing():
+            return
+        transport = writer.transport
+        if transport.get_write_buffer_size() > self.MAX_BUFFER:
+            self.counters['slow_clients'] += 1
+            logger.warning('admin: client not reading; dropped')
+            writer.close()
+            return
+        writer.write((json.dumps(message, separators=(',', ':')) + '\n').encode())
+
+    def _request(self, writer: asyncio.StreamWriter, line: bytes) -> None:
+        self.counters['requests'] += 1
+        try:
+            request = json.loads(line)
+            if not isinstance(request, dict):
+                raise ValueError('not an object')
+        except ValueError as error:
+            self.counters['bad_requests'] += 1
+            self._send(writer, dict(ok=False, error=f'bad request: {error}'))
+            return
+        rid = request.get('id')
+        op = request.get('op')
+
+        def reply(**fields: Any) -> None:
+            self._send(writer, dict(fields, id=rid))
+
+        if op == 'status':
+            reply(ok=True, status=self.status())
+        elif op == 'events':
+            self.subscribers.add(writer)
+            reply(ok=True, status=self.status())
+        elif op == 'hci_cmd':
+            task = asyncio.ensure_future(self._hci_cmd(request, reply))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+        else:
+            self.counters['bad_requests'] += 1
+            reply(ok=False, error=f'unknown op {op!r} (hci_cmd, status, events)')
+
+    def _take_token(self) -> bool:
+        now = self.clock()
+        self.tokens = min(self.rate, self.tokens + (now - self.t_tokens) * self.rate)
+        self.t_tokens = now
+        if self.tokens < 1.0:
+            return False
+        self.tokens -= 1.0
+        return True
+
+    def allowed(self, opcode: int) -> bool:
+        return opcode >> 10 in self.ALLOWED_OGF or opcode in self.ALLOWED_OPCODES
+
+    async def _hci_cmd(self, request: dict[str, Any], reply) -> None:
+        self.counters['hci_cmds'] += 1
+        try:
+            opcode = request.get('opcode')
+            if isinstance(opcode, str):
+                opcode = int(opcode, 0)
+            if not isinstance(opcode, int) or not 0 <= opcode <= 0xFFFF:
+                raise ValueError('opcode: an integer 0..0xFFFF')
+            params = bytes.fromhex(request.get('params') or '')
+            if len(params) > 255:
+                raise ValueError('params: at most 255 bytes')
+        except (TypeError, ValueError) as error:
+            self.counters['bad_requests'] += 1
+            reply(ok=False, error=f'bad hci_cmd: {error}')
+            return
+        if not self.allowed(opcode):
+            self.counters['refused'] += 1
+            reply(
+                ok=False,
+                error='opcode 0x%04x not allowed on the admin socket (vendor OGF 0x3F, '
+                'OGF 0x04 / 0x05 and 0x2014 only: the proxy owns the controller state)'
+                % opcode,
+            )
+            return
+        if not self._take_token():
+            self.counters['rate_limited'] += 1
+            reply(ok=False, error='rate limit (%g commands/s)' % self.rate)
+            return
+        logger.debug('admin: hci_cmd 0x%04x (%d bytes)', opcode, len(params))
+        try:
+            result = await self.host.admin_command(opcode, params, self.timeout)
+        except Exception as error:  # pylint: disable=broad-except
+            # AdminRefused carries the reason; anything else is still a reply
+            self.counters['refused'] += 1
+            if 'unanswered' in str(error):
+                self.counters['timeouts'] += 1
+            logger.debug('admin: hci_cmd 0x%04x refused: %s', opcode, error)
+            reply(ok=False, opcode=opcode, error=str(error))
+            return
+        self.counters['hci_ok'] += 1
+        logger.debug('admin: hci_cmd 0x%04x -> %s', opcode, result['kind'])
+        reply(ok=True, opcode=opcode, **result)
+
+    def _on_event(self, event: dict[str, Any]) -> None:
+        logger.debug(
+            'admin: event %s%s',
+            event.get('event'),
+            (' peer ' + short_address(event.get('peer'))) if event.get('peer') else '',
+        )
+        for writer in list(self.subscribers):
+            self.counters['events_sent'] += 1
+            self._send(writer, event)
+
+
+# -----------------------------------------------------------------------------
 # The API side
 # -----------------------------------------------------------------------------
 @dataclasses.dataclass
@@ -1706,6 +2100,7 @@ class ProxyServer:
         self.advertisement_queue: list = []
         self._flush_task: asyncio.Task | None = None
         self.on_ready_hooks: list[Callable[[bool], None]] = []
+        self.admin: AdminServer | None = None  # run() sets it
         self.counters = dict(
             advertisements=0,
             advertisement_batches=0,
@@ -2433,12 +2828,23 @@ async def run(
     mdns_ip: str | None = None,
     ready: Callable[[ProxyServer], None] | None = None,
     stop: asyncio.Event | None = None,
+    admin_socket: str | None = None,
 ) -> None:
     '''
     Serve the API and run the host until `stop` is set (default: SIGTERM or SIGINT).
-    `ready(proxy)` is called once the API listens.
+    `ready(proxy)` is called once the API listens. admin_socket: path of the
+    AdminServer's Unix socket (None: none).
     '''
     await proxy.start(bind, port)
+    admin = None
+    if admin_socket:
+        admin = AdminServer(proxy.host, admin_socket)
+        try:
+            await admin.start()
+        except (OSError, RuntimeError) as error:
+            logger.warning('admin: not serving: %s', error)
+            admin = None
+    proxy.admin = admin
     logger.info(
         'api: listening on %s:%d as %s (%s)',
         bind,
@@ -2471,6 +2877,8 @@ async def run(
             pass
         if announcement:
             await announcement.close()
+        if admin is not None:
+            await admin.close()
         await proxy.close()
 
 
@@ -2552,6 +2960,13 @@ TRANSPORT is any Bumble transport spec, for example:
     help='10 hex digits: LE Set Host Channel Classification sent after every Reset',
 )
 @click.option(
+    '--admin-socket',
+    default=default_admin_socket,
+    show_default='$XDG_RUNTIME_DIR/bumble-esphome-proxy/admin.sock',
+    help='Local admin socket (0600: HCI commands through the proxy, status, '
+    'connection events; see AdminServer); "none" turns it off',
+)
+@click.option(
     '--snoop-file',
     help='btsnoop log of all HCI traffic (str.format fields now, pid; '
     'rotated to FILE.1 at 64 MiB)',
@@ -2586,6 +3001,7 @@ def main(
     udp_remote_port,
     probe_interval,
     channel_map,
+    admin_socket,
     snoop_file,
 ):
     '''ESPHome Bluetooth proxy for Home Assistant on the controller at TRANSPORT.'''
@@ -2635,7 +3051,16 @@ def main(
     )
     proxy = ProxyServer(host, identity, psk=psk, connections=connections, allow=allow)
     del psk
-    asyncio.run(run(proxy, bind=bind, port=port, mdns=not no_mdns, mdns_ip=mdns_ip))
+    asyncio.run(
+        run(
+            proxy,
+            bind=bind,
+            port=port,
+            mdns=not no_mdns,
+            mdns_ip=mdns_ip,
+            admin_socket=None if admin_socket in ('', 'none') else admin_socket,
+        )
+    )
 
 
 # -----------------------------------------------------------------------------

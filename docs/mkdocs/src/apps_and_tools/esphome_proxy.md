@@ -49,6 +49,25 @@ peripheral role.
     when its IO capabilities allow nothing else. Bonds go to `--bond-file` (default
     `STATE_DIR/bonds.json`).
 
+!!! info "Admin socket"
+    A program on the same host that needs the controller while the proxy is its only HCI
+    host (a controller that takes one command at a time cannot have two hosts) asks the
+    proxy, the way BlueZ's management socket stands between programs and the kernel's HCI
+    devices. `--admin-socket` (default `$XDG_RUNTIME_DIR/bumble-esphome-proxy/admin.sock`,
+    `none` turns it off) is a 0600 Unix stream socket for the same user, newline-delimited
+    JSON with an `id` echoed in each reply:
+    ```
+    {"id": 1, "op": "hci_cmd", "opcode": 65521, "params": "01"}
+        -> {"id": 1, "ok": true, "opcode": 65521, "kind": "complete", "return": "00..."}
+    {"id": 2, "op": "status"}   -> {"id": 2, "ok": true, "status": {"session_up": true, ...}}
+    {"id": 3, "op": "events"}   -> the status, then session_up / session_down / conn_up /
+                                   conn_down / connecting lines on that connection
+    ```
+    A command waits for the proxy's own command in flight, is answered or refused within
+    2 s (an unanswered one restarts the HCI session, as an unanswered probe does), is
+    refused while the session is down, above 10 commands/s, and outside vendor (OGF 0x3F),
+    informational / status (OGF 0x04 / 0x05) and LE Set Host Channel Classification.
+
 !!! info "Running the proxy"
     ```
     pip install "bumble[esphome]"
